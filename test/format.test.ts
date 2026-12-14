@@ -70,6 +70,12 @@ describe("computeTps", () => {
     expect(computeTps(30, 0.5, 0.25)).toBe(60);
     expect(computeTps(30, 0.1, 0.25)).toBeNull();
   });
+
+  test("clamps very short elapsed windows instead of returning null", () => {
+    expect(computeTps(30, 0.1, 0.25, true)).toBe(120);
+    expect(computeTps(11, 0.078, 0.1, true)).toBe(110);
+    expect(computeTps(50, 0.5, 1, true)).toBe(50);
+  });
 });
 
 describe("computeSessionTotals", () => {

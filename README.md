@@ -89,7 +89,7 @@ Optional config lives at `~/.pi/agent/pi-footer.json` (override path with `PI_FO
   "tpsWindowSec": 1,
   "tpsUpdateMs": 200,
   "tpsMinElapsedSec": 1,
-  "finalMinElapsedSec": 0.25,
+  "finalMinElapsedSec": 0.1,
   "tpsThresholds": { "fast": 50, "slow": 20 },
   "contextThresholds": { "warning": 60, "error": 85 },
   "statsWindowSec": 60,
@@ -113,7 +113,7 @@ Optional config lives at `~/.pi/agent/pi-footer.json` (override path with `PI_FO
 
 - Live TPS uses a sliding window over provider-reported `usage.output`, falling back to a `chars / 4` estimate for providers that only report usage at the end.
 - Timing starts at the first generated token, so TTFT does not drag the number down.
-- Live TPS requires `tpsMinElapsedSec` (default 1s) to avoid spikes from provider usage lumps; final TPS uses `finalMinElapsedSec` (default 0.25s).
+- Live TPS clamps very short windows to `tpsMinElapsedSec` (default 1s) to avoid spikes from provider usage lumps; final TPS clamps to `finalMinElapsedSec` (default 0.1s) so quick replies still show a nonzero rate.
 - Text, thinking, and tool-call deltas all count toward generation speed.
 - Final request TPS uses the completed output tokens over generation time (first token to end).
 

@@ -132,7 +132,7 @@ const DEFAULT_CONFIG: FooterConfig = {
   tpsWindowSec: 1,
   tpsUpdateMs: 200,
   tpsMinElapsedSec: 1,
-  finalMinElapsedSec: 0.25,
+  finalMinElapsedSec: 0.1,
   tpsThresholds: { fast: 50, slow: 20 },
   contextThresholds: { warning: 60, error: 85 },
   statsWindowSec: 60,
@@ -396,7 +396,7 @@ function streamLiveTps(
   const elapsedSec = (now - baseline.at) / 1000;
   const delta = stream.output - baseline.output;
   const tokens = delta > 0 ? delta : stream.output;
-  return computeTps(tokens, elapsedSec, config.tpsMinElapsedSec);
+  return computeTps(tokens, elapsedSec, config.tpsMinElapsedSec, true);
 }
 
 // ─── Rendering helpers ───────────────────────────────────────────────
@@ -1259,6 +1259,7 @@ export default function piFooter(pi: ExtensionAPI): void {
       output,
       generationMs / 1000,
       config.finalMinElapsedSec,
+      true,
     );
     const cost = usage?.cost?.total ?? 0;
     const billed = cost === 0 || Boolean(usage?.cost?.totalFromProvider);
@@ -1328,7 +1329,12 @@ export default function piFooter(pi: ExtensionAPI): void {
           0,
         );
         const ttft = turnRequests[0]?.ttftMs ?? null;
-        const tps = computeTps(output, generation / 1000, 0.25);
+        const tps = computeTps(
+          output,
+          generation / 1000,
+          config.finalMinElapsedSec,
+          true,
+        );
         const last = turnRequests[turnRequests.length - 1];
         const stalls = turnRequests.reduce((sum, r) => sum + r.stallCount, 0);
         const lastModel = last

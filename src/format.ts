@@ -142,9 +142,14 @@ export function computeTps(
   totalOutput: number,
   elapsedSec: number,
   minElapsed = 1,
+  clampToMin = false,
 ): number | null {
   if (!Number.isFinite(totalOutput) || totalOutput <= 0) return null;
-  if (!Number.isFinite(elapsedSec) || elapsedSec < minElapsed) return null;
+  if (!Number.isFinite(elapsedSec) || elapsedSec < 0) return null;
+  if (elapsedSec < minElapsed) {
+    if (!clampToMin) return null;
+    return Math.round(totalOutput / Math.max(minElapsed, 0.001));
+  }
   return Math.round(totalOutput / elapsedSec);
 }
 
