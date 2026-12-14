@@ -430,7 +430,7 @@ function renderContext(
         : "success";
   return (
     theme.fg("muted", "[") +
-    theme.fg("success", fmtTokenCount(used)) +
+    theme.fg("accent", fmtTokenCount(used)) +
     theme.fg("muted", `/${fmtTokenCount(contextWindow)} · `) +
     theme.fg(pctColor, `${pct}%`) +
     theme.fg("muted", "]")
@@ -525,25 +525,34 @@ function renderModel(
 }
 
 function renderTokens(totals: SessionTotals, theme: Theme): string {
-  return theme.fg(
-    "dim",
-    `↑${fmtTokenCount(totals.input)} ↓${fmtTokenCount(totals.output)}`,
+  return (
+    theme.fg("accent", `↑${fmtTokenCount(totals.input)}`) +
+    theme.fg("muted", " ") +
+    theme.fg("success", `↓${fmtTokenCount(totals.output)}`)
   );
 }
 
 function renderCache(totals: SessionTotals, theme: Theme): string {
   const rate = cacheHitRate(totals);
-  const pieces = [`cache ${Math.round(rate ?? 0)}%`];
+  const pieces = [
+    theme.fg("muted", "cache ") +
+      theme.fg(cacheColor(rate), `${Math.round(rate ?? 0)}%`),
+  ];
   if (totals.cacheRead > 0 || totals.cacheWrite > 0) {
     pieces.push(
-      `R${fmtTokenCount(totals.cacheRead)} W${fmtTokenCount(totals.cacheWrite)}`,
+      theme.fg("success", `R${fmtTokenCount(totals.cacheRead)}`) +
+        theme.fg("muted", " ") +
+        theme.fg("warning", `W${fmtTokenCount(totals.cacheWrite)}`),
     );
   }
-  return theme.fg("dim", pieces.join(" "));
+  return pieces.join(theme.fg("muted", " "));
 }
 
 function renderCost(totals: SessionTotals, theme: Theme): string {
-  return theme.fg("dim", fmtCost(totals.cost, totals.billed) || "$0.000");
+  return theme.fg(
+    costColor(totals.cost, totals.billed),
+    fmtCost(totals.cost, totals.billed) || "$0.000",
+  );
 }
 
 function renderPrice(
@@ -553,7 +562,16 @@ function renderPrice(
   const price = fmtPrice(
     model?.cost as { input?: number; output?: number } | undefined,
   );
-  return theme.fg("dim", `price ${price || "unknown"}`);
+  if (!price) {
+    return theme.fg("muted", "price ") + theme.fg("dim", "unknown");
+  }
+  const [inputPrice = "", outputPrice = ""] = price.split("/");
+  return (
+    theme.fg("muted", "price ") +
+    theme.fg("success", inputPrice) +
+    theme.fg("muted", "/") +
+    theme.fg("warning", outputPrice)
+  );
 }
 
 function renderClock(now: Date, theme: Theme): string {
@@ -600,39 +618,90 @@ function roundOr(value: number | null | undefined, fallback = 0): string {
   return `${Math.round(value)}`;
 }
 
+type StatColor = "success" | "warning" | "error" | "dim" | "accent" | "muted";
+
+function tpsColor(
+  tps: number | null | undefined,
+  config: FooterConfig,
+): StatColor {
+  if (!tps || tps <= 0) return "dim";
+  const tier = speedTier(tps, config.tpsThresholds);
+  return tier === "fast"
+    ? "success"
+    : tier === "medium"
+      ? "warning"
+      : tier === "slow"
+        ? "error"
+        : "dim";
+}
+
+function latencyColor(ms: number | null | undefined): StatColor {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return "dim";
+  if (ms <= 1000) return "success";
+  if (ms <= 3000) return "warning";
+  return "error";
+}
+
+function durationColor(ms: number | null | undefined): StatColor {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return "dim";
+  if (ms <= 3000) return "success";
+  if (ms <= 15_000) return "warning";
+  return "error";
+}
+
+function cacheColor(rate: number | null | undefined): StatColor {
+  if (rate === null || rate === undefined || !Number.isFinite(rate))
+    return "dim";
+  if (rate >= 70) return "success";
+  if (rate >= 30) return "warning";
+  if (rate > 0) return "error";
+  return "dim";
+}
+
+function costColor(cost: number, billed: boolean): StatColor {
+  if (!Number.isFinite(cost) || cost <= 0) return "dim";
+  return billed ? "accent" : "warning";
+}
+
 function renderTps(
   tps: number | null,
   theme: Theme,
   config: FooterConfig,
 ): string {
   const value = tps ?? 0;
-  const tier = value > 0 ? speedTier(value, config.tpsThresholds) : "none";
-  const color =
-    tier === "fast"
-      ? "success"
-      : tier === "medium"
-        ? "warning"
-        : tier === "slow"
-          ? "error"
-          : "dim";
-  return theme.fg(color, `${value} t/s`);
+  return (
+    theme.fg(tpsColor(value, config), `${value}`) + theme.fg("muted", " t/s")
+  );
 }
 
 function renderLastRequest(
   request: RequestMetrics | null,
   theme: Theme,
 ): string {
+  const sep = theme.fg("muted", " · ");
   if (!request) {
-    return theme.fg("dim", "last 0 out · $0.000 · no stalls");
+    return (
+      theme.fg("muted", "last ") +
+      theme.fg("dim", "0 out") +
+      sep +
+      theme.fg("dim", "$0.000") +
+      sep +
+      theme.fg("dim", "no stalls")
+    );
   }
-  const pieces = [
-    `${fmtTokenCount(request.output)} out`,
-    fmtCost(request.cost, request.billed) || "$0.000",
+  const costText = fmtCost(request.cost, request.billed) || "$0.000";
+  const stallText =
     request.stallCount > 0
       ? `${request.stallCount} stall${request.stallCount === 1 ? "" : "s"} (${fmtDuration(request.maxGapMs)})`
-      : "no stalls",
-  ];
-  return theme.fg("dim", `last ${pieces.join(" · ")}`);
+      : "no stalls";
+  return (
+    theme.fg("muted", "last ") +
+    theme.fg("accent", `${fmtTokenCount(request.output)} out`) +
+    sep +
+    theme.fg(costColor(request.cost, request.billed), costText) +
+    sep +
+    theme.fg(request.stallCount > 0 ? "error" : "success", stallText)
+  );
 }
 
 interface ModelBreakdownRow {
@@ -942,11 +1011,21 @@ export default function piFooter(pi: ExtensionAPI): void {
               config.sparklinePoints,
             );
 
+            const statPart = (
+              label: string,
+              value: number | null,
+              fallback: number,
+            ): string =>
+              theme.fg("muted", label) +
+              theme.fg(
+                tpsColor(value ?? fallback, config),
+                roundOr(value, fallback),
+              );
             const statsParts = config.segments.tpsStats
               ? [
-                  theme.fg("muted", `avg ${roundOr(stats.windowAvg, lastTps)}`),
-                  theme.fg("muted", `μ ${roundOr(stats.mean, lastTps)}`),
-                  theme.fg("muted", `p95 ${roundOr(stats.p95, lastTps)}`),
+                  statPart("avg ", stats.windowAvg, lastTps),
+                  statPart("μ ", stats.mean, lastTps),
+                  statPart("p95 ", stats.p95, lastTps),
                 ].join(theme.fg("muted", " · "))
               : "";
 
@@ -968,19 +1047,23 @@ export default function piFooter(pi: ExtensionAPI): void {
             }
             if (config.segments.ttft) {
               rightParts.push(
-                theme.fg("dim", `ttft ${fmtDuration(currentTtft)}`),
+                theme.fg("muted", "ttft ") +
+                  theme.fg(latencyColor(currentTtft), fmtDuration(currentTtft)),
               );
             }
             if (statsParts) rightParts.push(statsParts);
             if (config.segments.sparkline) {
-              rightParts.push(theme.fg("dim", stats.sparkline || "▄"));
+              rightParts.push(
+                theme.fg(tpsColor(currentTps, config), stats.sparkline || "▄"),
+              );
             }
             if (config.segments.elapsed) {
               rightParts.push(
-                theme.fg(
-                  active ? "accent" : "dim",
-                  `elapsed ${fmtDuration(currentElapsed)}`,
-                ),
+                theme.fg("muted", "elapsed ") +
+                  theme.fg(
+                    active ? "accent" : durationColor(currentElapsed),
+                    fmtDuration(currentElapsed),
+                  ),
               );
             }
             if (config.segments.lastRequest) {
@@ -1340,10 +1423,27 @@ export default function piFooter(pi: ExtensionAPI): void {
         const lastModel = last
           ? modelLabel({ id: last.model, provider: last.provider })
           : "";
-        ctx.ui.notify(
-          `↑${fmtTokenCount(input)} ↓${fmtTokenCount(output)} · ${tps ?? 0} t/s · ttft ${fmtDuration(ttft ?? 0)} · ${fmtDuration(elapsed)} · ${fmtCost(cost, billed) || "$0.000"}${stalls > 0 ? ` · ${stalls} stall(s)` : ""} · ${last?.provider ?? ""} ${lastModel} · thinking ${last?.thinking || "off"}`,
-          "info",
-        );
+        const theme = ctx.ui.theme;
+        const sep = theme.fg("muted", " · ");
+        const stallText = stalls > 0 ? `${stalls} stall(s)` : "no stalls";
+        const notifyParts = [
+          theme.fg("accent", `↑${fmtTokenCount(input)}`),
+          theme.fg("success", `↓${fmtTokenCount(output)}`),
+          theme.fg(tpsColor(tps ?? 0, config), `${tps ?? 0} t/s`),
+          theme.fg("muted", "ttft ") +
+            theme.fg(latencyColor(ttft), fmtDuration(ttft ?? 0)),
+          theme.fg("muted", "elapsed ") +
+            theme.fg(durationColor(elapsed), fmtDuration(elapsed)),
+          theme.fg(costColor(cost, billed), fmtCost(cost, billed) || "$0.000"),
+          theme.fg(stalls > 0 ? "error" : "success", stallText),
+          theme.fg("muted", last?.provider ?? "") +
+            (lastModel
+              ? theme.fg("muted", " ") + theme.fg("accent", lastModel)
+              : ""),
+          theme.fg("muted", "thinking ") +
+            renderThinking(theme, last?.thinking || "off"),
+        ];
+        ctx.ui.notify(notifyParts.join(sep), "info");
       }
     }
     requestRender?.();
