@@ -1,13 +1,23 @@
 import { describe, expect, test } from "bun:test";
 import {
+  cacheHitRate,
   computeSessionTotals,
+  computeTelemetryStats,
   computeTps,
+  contextBar,
+  emptyTotals,
   fmtCost,
+  fmtDuration,
+  fmtPrice,
   fmtTokenCount,
   formatCwd,
   modelLabel,
   parseGitStatus,
+  renderWaterfall,
+  sparkline,
+  speedTier,
   thinkingAbbr,
+  type RequestMetrics,
 } from "../src/format.ts";
 
 describe("fmtTokenCount", () => {
@@ -27,6 +37,24 @@ describe("fmtCost", () => {
     expect(fmtCost(0.0312, true)).toBe("$0.031");
     expect(fmtCost(0.0312, false)).toBe("$~0.031");
     expect(fmtCost(12.345, true)).toBe("$12.35");
+  });
+});
+
+describe("fmtPrice", () => {
+  test("formats input/output USD per million tokens", () => {
+    expect(fmtPrice(undefined)).toBe("");
+    expect(fmtPrice({})).toBe("");
+    expect(fmtPrice({ input: 0.27, output: 1.1 })).toBe("$0.27/$1.10");
+    expect(fmtPrice({ input: 0, output: 0.005 })).toBe("$0/$0.005");
+  });
+});
+
+describe("fmtDuration", () => {
+  test("formats milliseconds, seconds, and minutes", () => {
+    expect(fmtDuration(null)).toBe("—");
+    expect(fmtDuration(850)).toBe("850ms");
+    expect(fmtDuration(2345)).toBe("2.3s");
+    expect(fmtDuration(65_000)).toBe("1m05s");
   });
 });
 
@@ -55,6 +83,7 @@ describe("computeSessionTotals", () => {
             input: 100,
             output: 50,
             cacheRead: 10,
+            cacheWrite: 5,
             cost: { total: 0.01, totalFromProvider: true },
           },
         },
@@ -83,6 +112,7 @@ describe("computeSessionTotals", () => {
     expect(totals.input).toBe(125);
     expect(totals.output).toBe(55);
     expect(totals.cacheRead).toBe(10);
+    expect(totals.cacheWrite).toBe(5);
     expect(totals.cost).toBeCloseTo(0.012);
     expect(totals.billed).toBe(false);
   });
@@ -164,5 +194,111 @@ describe("thinkingAbbr", () => {
     expect(thinkingAbbr("minimal")).toBe("min");
     expect(thinkingAbbr("medium")).toBe("med");
     expect(thinkingAbbr("")).toBe("");
+  });
+});
+
+describe("cacheHitRate", () => {
+  test("computes cache read percentage of prompt tokens", () => {
+    const totals = { ...emptyTotals(), input: 25, cacheRead: 75 };
+    expect(cacheHitRate(totals)).toBe(75);
+    expect(cacheHitRate(emptyTotals())).toBeNull();
+  });
+});
+
+describe("contextBar", () => {
+  test("renders filled and empty cells", () => {
+    expect(contextBar(50, 8)).toBe("████░░░░");
+    expect(contextBar(100, 4)).toBe("████");
+    expect(contextBar(0, 4)).toBe("░░░░");
+    expect(contextBar(null)).toBe("");
+  });
+});
+
+describe("speedTier", () => {
+  test("classifies fast, medium, slow, and none", () => {
+    const thresholds = { fast: 50, slow: 20 };
+    expect(speedTier(60, thresholds)).toBe("fast");
+    expect(speedTier(25, thresholds)).toBe("medium");
+    expect(speedTier(10, thresholds)).toBe("slow");
+    expect(speedTier(null, thresholds)).toBe("none");
+  });
+});
+
+describe("sparkline", () => {
+  test("renders unicode sparkline", () => {
+    expect(sparkline([])).toBe("");
+    expect(sparkline([5, 5, 5])).toBe("▄▄▄");
+    expect(sparkline([0, 10]).length).toBe(2);
+    expect(sparkline([0, 10])[0]).toBe("▁");
+    expect(sparkline([0, 10])[1]).toBe("█");
+  });
+});
+
+function makeRequest(
+  index: number,
+  tps: number,
+  endedAt: number,
+  extra: Partial<RequestMetrics> = {},
+): RequestMetrics {
+  return {
+    index,
+    startedAt: endedAt - 2000,
+    endedAt,
+    durationMs: 2000,
+    generationMs: 1000,
+    ttftMs: 500,
+    input: 100,
+    output: 50,
+    cacheRead: 0,
+    cacheWrite: 0,
+    cost: 0.001,
+    billed: true,
+    model: "m",
+    provider: "p",
+    thinking: "low",
+    tps,
+    chars: 200,
+    deltas: 20,
+    gaps: [],
+    maxGapMs: 0,
+    stallCount: 0,
+    timeline: [{ atMs: 0, chars: 100 }],
+    ...extra,
+  };
+}
+
+describe("computeTelemetryStats", () => {
+  test("computes window average, mean, p95, and sparkline", () => {
+    const now = 100_000;
+    const history = [
+      makeRequest(1, 10, now - 120_000),
+      makeRequest(2, 20, now - 30_000),
+      makeRequest(3, 30, now - 10_000),
+      makeRequest(4, 40, now - 1_000),
+    ];
+    const stats = computeTelemetryStats(history, now, 60_000, 12);
+    expect(stats.count).toBe(4);
+    expect(stats.windowAvg).toBeCloseTo(30);
+    expect(stats.mean).toBeCloseTo(25);
+    expect(stats.p95).toBe(40);
+    expect(stats.sparkline.length).toBe(4);
+  });
+});
+
+describe("renderWaterfall", () => {
+  test("renders timeline and stalls", () => {
+    const request = makeRequest(1, 40, 10_000, {
+      gaps: [{ atMs: 1000, ms: 700 }],
+      maxGapMs: 700,
+      stallCount: 1,
+      timeline: [
+        { atMs: 0, chars: 100 },
+        { atMs: 1000, chars: 200 },
+      ],
+    });
+    const lines = renderWaterfall(request, 20);
+    expect(lines[0]).toContain("timeline");
+    expect(lines[1]).toContain("stalls (1");
+    expect(lines[2]).toContain("gap 700ms");
   });
 });

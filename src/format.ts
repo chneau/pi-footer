@@ -1,5 +1,5 @@
 /**
- * Pure formatting and parsing helpers for pi-footer.
+ * Pure formatting, parsing, and telemetry helpers for pi-footer.
  * Kept dependency-free so they can be unit tested without Pi installed.
  */
 
@@ -18,6 +18,7 @@ export interface SessionTotals {
   input: number;
   output: number;
   cacheRead: number;
+  cacheWrite: number;
   cost: number;
   /** True when every non-zero cost came from provider billing, not a catalog estimate. */
   billed: boolean;
@@ -33,7 +34,14 @@ interface EntryLike {
 }
 
 export function emptyTotals(): SessionTotals {
-  return { input: 0, output: 0, cacheRead: 0, cost: 0, billed: true };
+  return {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    cost: 0,
+    billed: true,
+  };
 }
 
 function addUsage(totals: SessionTotals, usage: UsageLike | undefined): void {
@@ -41,6 +49,7 @@ function addUsage(totals: SessionTotals, usage: UsageLike | undefined): void {
   totals.input += usage.input ?? 0;
   totals.output += usage.output ?? 0;
   totals.cacheRead += usage.cacheRead ?? 0;
+  totals.cacheWrite += usage.cacheWrite ?? 0;
   const cost = usage.cost?.total ?? 0;
   totals.cost += cost;
   if (cost > 0 && !usage.cost?.totalFromProvider) totals.billed = false;
@@ -92,6 +101,36 @@ export function fmtCost(cost: number, billed: boolean): string {
   if (!Number.isFinite(cost) || cost <= 0) return "";
   const digits = cost < 10 ? 3 : 2;
   return `$${billed ? "" : "~"}${cost.toFixed(digits)}`;
+}
+
+function fmtRate(value: number | undefined): string {
+  if (value === undefined || !Number.isFinite(value)) return "-";
+  if (value === 0) return "0";
+  if (value < 0.01) return value.toFixed(3);
+  return value.toFixed(2);
+}
+
+/** Input/output model price in USD per million tokens: `$0.27/$1.10`. */
+export function fmtPrice(
+  price: { input?: number; output?: number } | undefined | null,
+): string {
+  if (!price || (price.input === undefined && price.output === undefined)) {
+    return "";
+  }
+  return `$${fmtRate(price.input)}/$${fmtRate(price.output)}`;
+}
+
+/** Human duration: `850ms`, `2.3s`, `1m05s`. */
+export function fmtDuration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) {
+    return "—";
+  }
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const totalSeconds = Math.round(ms / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}m${String(seconds).padStart(2, "0")}s`;
 }
 
 /**
@@ -201,4 +240,182 @@ const THINKING_ABBR: Record<string, string> = {
 export function thinkingAbbr(level: string): string {
   if (!level) return "";
   return THINKING_ABBR[level] ?? level.slice(0, 3);
+}
+
+/** Cache hit rate as a percentage of prompt tokens, or null when unknown. */
+export function cacheHitRate(totals: SessionTotals): number | null {
+  const prompt = totals.input + totals.cacheRead + totals.cacheWrite;
+  if (prompt <= 0) return null;
+  return (totals.cacheRead / prompt) * 100;
+}
+
+/** Context usage bar, e.g. `█████░░░`. */
+export function contextBar(percent: number | null, width = 8): string {
+  if (percent === null || !Number.isFinite(percent)) return "";
+  const clamped = Math.max(0, Math.min(100, percent));
+  const filled = Math.round((clamped / 100) * width);
+  return "█".repeat(filled) + "░".repeat(Math.max(0, width - filled));
+}
+
+export interface TpsThresholds {
+  fast: number;
+  slow: number;
+}
+
+export type SpeedTier = "fast" | "medium" | "slow" | "none";
+
+export function speedTier(
+  tps: number | null,
+  thresholds: TpsThresholds,
+): SpeedTier {
+  if (tps === null || !Number.isFinite(tps)) return "none";
+  if (tps >= thresholds.fast) return "fast";
+  if (tps >= thresholds.slow) return "medium";
+  return "slow";
+}
+
+const SPARKS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+
+/** Unicode sparkline for a list of values. */
+export function sparkline(values: readonly number[]): string {
+  const nums = values.filter(
+    (value) => typeof value === "number" && Number.isFinite(value),
+  );
+  if (nums.length === 0) return "";
+  const min = Math.min(...nums);
+  const max = Math.max(...nums);
+  return nums
+    .map((value) => {
+      if (max === min) return "▄";
+      const index = Math.round(((value - min) / (max - min)) * 7);
+      return SPARKS[Math.max(0, Math.min(7, index))] ?? "▄";
+    })
+    .join("");
+}
+
+export function mean(values: readonly number[]): number | null {
+  const nums = values.filter((value) => Number.isFinite(value));
+  if (nums.length === 0) return null;
+  return nums.reduce((sum, value) => sum + value, 0) / nums.length;
+}
+
+/** Nearest-rank percentile, e.g. `percentile(values, 95)`. */
+export function percentile(
+  values: readonly number[],
+  p: number,
+): number | null {
+  const nums = values
+    .filter((value) => Number.isFinite(value))
+    .slice()
+    .sort((a, b) => a - b);
+  if (nums.length === 0) return null;
+  const rank = Math.ceil((Math.max(0, Math.min(100, p)) / 100) * nums.length);
+  const index = Math.max(0, Math.min(nums.length - 1, rank - 1));
+  return nums[index] ?? null;
+}
+
+export interface RequestGap {
+  /** Milliseconds after the request started. */
+  atMs: number;
+  ms: number;
+}
+
+export interface RequestTimelineBucket {
+  /** Milliseconds after the request started. */
+  atMs: number;
+  chars: number;
+}
+
+export interface RequestMetrics {
+  index: number;
+  startedAt: number;
+  endedAt: number;
+  durationMs: number;
+  generationMs: number;
+  ttftMs: number | null;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cost: number;
+  billed: boolean;
+  model: string;
+  provider: string;
+  thinking: string;
+  tps: number | null;
+  chars: number;
+  deltas: number;
+  gaps: RequestGap[];
+  maxGapMs: number;
+  stallCount: number;
+  timeline: RequestTimelineBucket[];
+}
+
+export interface TelemetryStats {
+  count: number;
+  windowAvg: number | null;
+  mean: number | null;
+  p95: number | null;
+  sparkline: string;
+  samples: number[];
+}
+
+/** Aggregate TPS stats across completed requests. */
+export function computeTelemetryStats(
+  history: readonly RequestMetrics[],
+  now: number,
+  windowMs: number,
+  sparklinePoints = 12,
+): TelemetryStats {
+  const all = history
+    .map((request) => request.tps)
+    .filter((tps): tps is number => tps !== null && Number.isFinite(tps));
+  const windowValues = history
+    .filter((request) => request.endedAt >= now - windowMs)
+    .map((request) => request.tps)
+    .filter((tps): tps is number => tps !== null && Number.isFinite(tps));
+  const recent = all.slice(-Math.max(1, sparklinePoints));
+  return {
+    count: history.length,
+    windowAvg: mean(windowValues),
+    mean: mean(all),
+    p95: percentile(all, 95),
+    sparkline: sparkline(recent),
+    samples: all,
+  };
+}
+
+/** Render a compact ASCII waterfall of the last request timeline. */
+export function renderWaterfall(request: RequestMetrics, width = 40): string[] {
+  const lines: string[] = [];
+  const duration = Math.max(1, request.durationMs);
+  const buckets = Math.max(4, width);
+  const counts = Array.from({ length: buckets }, () => 0);
+  for (const point of request.timeline) {
+    const bucket = Math.max(
+      0,
+      Math.min(buckets - 1, Math.floor((point.atMs / duration) * buckets)),
+    );
+    counts[bucket] = (counts[bucket] ?? 0) + point.chars;
+  }
+  const max = Math.max(1, ...counts);
+  const bars = counts
+    .map((count) => {
+      if (count <= 0) return "·";
+      const index = Math.max(0, Math.min(7, Math.round((count / max) * 7)));
+      return SPARKS[index] ?? "▁";
+    })
+    .join("");
+  lines.push(`timeline ${fmtDuration(request.durationMs)} (${bars})`);
+  if (request.gaps.length > 0) {
+    lines.push(
+      `stalls (${request.gaps.length}, max ${fmtDuration(request.maxGapMs)}):`,
+    );
+    for (const gap of request.gaps) {
+      lines.push(`  +${fmtDuration(gap.atMs)} gap ${fmtDuration(gap.ms)}`);
+    }
+  } else {
+    lines.push("stalls: none");
+  }
+  return lines;
 }
