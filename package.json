@@ -48,7 +48,8 @@
     "check:lint": "bun lint --no-script",
     "check:export": "bun x fallow dead-code --unused-exports",
     "lint": "bun check --no-script",
-    "all": "bun run --sequential --no-exit-on-error upgrade check"
+    "all": "bun run --sequential --no-exit-on-error upgrade check",
+    "release": "bun run scripts/release.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

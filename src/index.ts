@@ -17,6 +17,7 @@ import {
   appendFileSync,
   mkdirSync,
   readFileSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -143,6 +144,10 @@ export interface FooterConfig {
   contextAlerts: boolean;
   quotaPollMs: number;
   colors: ColorOverrides;
+  statsScope: "all" | "session";
+  separator: string;
+  benchmarks: Record<string, number>;
+  stallAlertMs: number;
 }
 
 const DEFAULT_SEGMENTS: FooterSegments = {
@@ -186,13 +191,17 @@ const DEFAULT_CONFIG: FooterConfig = {
   sparklinePoints: 12,
   stallThresholdMs: 500,
   maxHistory: 500,
-  notifyOnTurn: true,
+  notifyOnTurn: false,
   persistHistory: true,
   historyPath: "",
   budgetLimitUsd: 0,
   contextAlerts: true,
   quotaPollMs: 60_000,
   colors: {},
+  statsScope: "all",
+  separator: " │ ",
+  benchmarks: {},
+  stallAlertMs: 5000,
 };
 
 function boolValue(value: unknown, fallback: boolean): boolean {
@@ -287,6 +296,16 @@ export function parseConfig(raw: unknown): FooterConfig {
       colors[role] = rawColors[role] as string;
     }
   }
+  const rawBenchmarks =
+    object.benchmarks && typeof object.benchmarks === "object"
+      ? (object.benchmarks as Record<string, unknown>)
+      : {};
+  const benchmarks: Record<string, number> = {};
+  for (const [key, value] of Object.entries(rawBenchmarks)) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      benchmarks[key] = value;
+    }
+  }
 
   return {
     segments,
@@ -369,6 +388,18 @@ export function parseConfig(raw: unknown): FooterConfig {
       3_600_000,
     ),
     colors,
+    statsScope: object.statsScope === "session" ? "session" : "all",
+    separator:
+      typeof object.separator === "string" && object.separator.length > 0
+        ? object.separator
+        : DEFAULT_CONFIG.separator,
+    benchmarks,
+    stallAlertMs: numValue(
+      object.stallAlertMs,
+      DEFAULT_CONFIG.stallAlertMs,
+      500,
+      600_000,
+    ),
   };
 }
 
@@ -454,6 +485,8 @@ function loadHistoryFile(path: string, max: number): RequestMetrics[] {
           maxGapMs: row.maxGapMs ?? 0,
           stallCount: row.stallCount ?? 0,
           timeline: Array.isArray(row.timeline) ? row.timeline : [],
+          stopReason: row.stopReason,
+          error: row.error,
         });
       } catch {
         // Skip malformed lines.
@@ -468,7 +501,7 @@ function loadHistoryFile(path: string, max: number): RequestMetrics[] {
 function appendHistoryFile(path: string, metrics: RequestMetrics): void {
   try {
     mkdirSync(dirname(path), { recursive: true });
-    appendFileSync(path, `${JSON.stringify(metrics)}\n`, "utf8");
+    appendFileSync(path, `${serializeMetrics(metrics)}\n`, "utf8");
   } catch {
     // History persistence is best-effort.
   }
@@ -480,7 +513,7 @@ function rewriteHistoryFile(
 ): void {
   try {
     mkdirSync(dirname(path), { recursive: true });
-    const payload = history.map((row) => JSON.stringify(row)).join("\n");
+    const payload = history.map((row) => serializeMetrics(row)).join("\n");
     writeFileSync(path, payload ? `${payload}\n` : "", "utf8");
   } catch {
     // History persistence is best-effort.
@@ -598,6 +631,36 @@ function loadModelCatalog(): void {
   }
 }
 
+let catalogRefreshStarted = false;
+
+async function refreshModelCatalog(): Promise<boolean> {
+  if (catalogRefreshStarted) return false;
+  catalogRefreshStarted = true;
+  const path = join(homedir(), ".cache", "pi", "models-dev.json");
+  try {
+    const stats = statSync(path);
+    if (Date.now() - stats.mtimeMs < 24 * 60 * 60 * 1000) return false;
+  } catch {
+    // Missing cache; fetch below.
+  }
+  try {
+    const response = await fetch("https://models.dev/api.json", {
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) return false;
+    const text = await response.text();
+    if (text.length < 100) return false;
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text, "utf8");
+    catalogCache.clear();
+    catalogLoaded = false;
+    loadModelCatalog();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function catalogLookup(
   provider: string | undefined,
   id: string | undefined,
@@ -621,7 +684,16 @@ function resolveModelPrice(
 
 function resolveBenchmark(
   model: ExtensionContext["model"] | undefined,
+  config?: FooterConfig,
 ): number | undefined {
+  const provider = model?.provider ?? "";
+  const id = model?.id ?? "";
+  if (config) {
+    for (const key of [`${provider}/${id}`, id, modelLabel(model)]) {
+      const value = config.benchmarks[key];
+      if (typeof value === "number" && Number.isFinite(value)) return value;
+    }
+  }
   return catalogLookup(model?.provider, model?.id)?.benchmark;
 }
 
@@ -636,6 +708,7 @@ interface QuotaStatus {
   remaining?: number;
   balance?: number;
   currency?: string;
+  reset?: string;
   error?: string;
 }
 
@@ -644,41 +717,88 @@ const PROVIDER_ENV_KEYS: Record<string, string> = {
   deepseek: "DEEPSEEK_API_KEY",
 };
 
+function readAuthFile(): Record<string, unknown> {
+  try {
+    return JSON.parse(
+      readFileSync(join(homedir(), ".pi", "agent", "auth.json"), "utf8"),
+    ) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+}
+
+function entryToken(entry: unknown): string | undefined {
+  if (typeof entry === "string" && entry) return entry;
+  if (entry && typeof entry === "object") {
+    const obj = entry as Record<string, unknown>;
+    for (const key of ["key", "access", "access_token", "token"]) {
+      if (typeof obj[key] === "string" && obj[key]) return obj[key];
+    }
+  }
+  return undefined;
+}
+
 function readAuthKeys(): Record<string, string> {
   const keys: Record<string, string> = {};
   for (const [provider, envKey] of Object.entries(PROVIDER_ENV_KEYS)) {
     const value = process.env[envKey];
     if (value) keys[provider] = value;
   }
-  try {
-    const auth = JSON.parse(
-      readFileSync(join(homedir(), ".pi", "agent", "auth.json"), "utf8"),
-    ) as Record<string, unknown>;
-    for (const [provider, entry] of Object.entries(auth)) {
-      if (provider in PROVIDER_ENV_KEYS && !keys[provider]) {
-        if (typeof entry === "string" && entry) keys[provider] = entry;
-        else if (entry && typeof entry === "object") {
-          const key = (entry as { key?: unknown }).key;
-          if (typeof key === "string" && key) keys[provider] = key;
-        }
-      }
+  const auth = readAuthFile();
+  for (const [provider, entry] of Object.entries(auth)) {
+    if (provider in PROVIDER_ENV_KEYS && !keys[provider]) {
+      const token = entryToken(entry);
+      if (token) keys[provider] = token;
     }
-  } catch {
-    // No auth file or malformed; env keys still work.
   }
   return keys;
 }
 
-async function fetchJson(url: string, key: string): Promise<unknown> {
+async function fetchJsonWithHeaders(
+  url: string,
+  headers: Record<string, string>,
+): Promise<unknown> {
   const response = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${key}`,
-      Accept: "application/json",
-    },
+    headers: { Accept: "application/json", ...headers },
     signal: AbortSignal.timeout(5000),
   });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.json();
+}
+
+async function fetchJson(url: string, key: string): Promise<unknown> {
+  return fetchJsonWithHeaders(url, { Authorization: `Bearer ${key}` });
+}
+
+function findNumericField(
+  node: unknown,
+  names: string[],
+  depth = 0,
+): number | undefined {
+  if (depth > 6 || !node || typeof node !== "object") return undefined;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = findNumericField(item, names, depth + 1);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  const obj = node as Record<string, unknown>;
+  for (const name of names) {
+    const value = obj[name];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (typeof value === "string" && value.trim() !== "") {
+      const parsed = Number(value);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  for (const value of Object.values(obj)) {
+    if (value && typeof value === "object") {
+      const found = findNumericField(value, names, depth + 1);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
 }
 
 async function fetchOpenRouterQuota(key: string): Promise<QuotaStatus> {
@@ -707,6 +827,8 @@ async function fetchOpenRouterQuota(key: string): Promise<QuotaStatus> {
       used,
       limit,
       remaining,
+      reset:
+        typeof data.limit_reset === "string" ? data.limit_reset : undefined,
     };
   } catch (error) {
     return {
@@ -751,6 +873,112 @@ async function fetchDeepSeekQuota(key: string): Promise<QuotaStatus> {
   }
 }
 
+function extractChatGptAccountId(token: string): string | undefined {
+  try {
+    const payload = token.split(".")[1];
+    if (!payload) return undefined;
+    const decoded = JSON.parse(
+      atob(payload.replaceAll("-", "+").replaceAll("_", "/")),
+    ) as Record<string, unknown>;
+    const claim = decoded["https://api.openai.com/auth"] as
+      Record<string, unknown> | undefined;
+    const accountId = claim?.chatgpt_account_id;
+    return typeof accountId === "string" ? accountId : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function fetchCodexQuota(token: string): Promise<QuotaStatus> {
+  try {
+    const accountId = extractChatGptAccountId(token);
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+    };
+    if (accountId) headers["chatgpt-account-id"] = accountId;
+    const json = await fetchJsonWithHeaders(
+      "https://chatgpt.com/backend-api/wham/usage",
+      headers,
+    );
+    const raw = findNumericField(json, [
+      "used_percent",
+      "usedPercent",
+      "percent",
+      "utilization",
+    ]);
+    if (raw === undefined) {
+      return {
+        provider: "codex",
+        ok: false,
+        percent: null,
+        error: "no usage data",
+      };
+    }
+    const percent = Math.min(100, Math.max(0, raw <= 1 ? raw * 100 : raw));
+    const resetSeconds = findNumericField(json, [
+      "resets_in_seconds",
+      "resetsInSeconds",
+    ]);
+    return {
+      provider: "codex",
+      ok: true,
+      percent,
+      reset:
+        resetSeconds !== undefined
+          ? fmtDuration(resetSeconds * 1000)
+          : undefined,
+    };
+  } catch (error) {
+    return {
+      provider: "codex",
+      ok: false,
+      percent: null,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+async function fetchClaudeQuota(token: string): Promise<QuotaStatus> {
+  try {
+    const json = await fetchJsonWithHeaders(
+      "https://api.anthropic.com/api/oauth/usage",
+      {
+        Authorization: `Bearer ${token}`,
+        "anthropic-beta": "oauth-2025-04-20",
+        "anthropic-version": "2023-06-01",
+      },
+    );
+    const raw = findNumericField(json, [
+      "utilization",
+      "used_percent",
+      "usedPercent",
+      "percent",
+    ]);
+    if (raw === undefined) {
+      return {
+        provider: "claude",
+        ok: false,
+        percent: null,
+        error: "no usage data",
+      };
+    }
+    const percent = Math.min(100, Math.max(0, raw <= 1 ? raw * 100 : raw));
+    return {
+      provider: "claude",
+      ok: true,
+      percent,
+      reset: undefined,
+    };
+  } catch (error) {
+    return {
+      provider: "claude",
+      ok: false,
+      percent: null,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
 // ─── Telemetry tracking ──────────────────────────────────────────────
 
 interface OutputSample {
@@ -763,6 +991,7 @@ interface StreamState {
   startAt: number;
   firstTokenAt?: number;
   lastDeltaAt: number;
+  stallAlerted: boolean;
   lastTokenAt: number;
   output: number;
   chars: number;
@@ -778,6 +1007,13 @@ interface StreamState {
   timeline: RequestTimelineBucket[];
   lastTimelineAt: number;
   samples: OutputSample[];
+}
+
+function serializeMetrics(metrics: RequestMetrics): string {
+  return JSON.stringify({
+    ...metrics,
+    timeline: metrics.timeline.slice(-50),
+  });
 }
 
 function messageKey(message: unknown): string {
@@ -1058,19 +1294,16 @@ function renderPrice(
 function renderScore(
   model: ExtensionContext["model"] | undefined,
   theme: Theme,
+  config: FooterConfig,
 ): string {
-  const score = resolveBenchmark(model);
-  if (score === undefined) {
-    return theme.fg("muted", "score ") + theme.fg("dim", "n/a");
-  }
+  const score = resolveBenchmark(model, config);
+  if (score === undefined) return "";
   const color = score >= 80 ? "success" : score >= 60 ? "warning" : "error";
   return theme.fg("muted", "score ") + theme.fg(color, `${Math.round(score)}`);
 }
 
 function renderQuota(quotas: readonly QuotaStatus[], theme: Theme): string {
-  if (quotas.length === 0) {
-    return theme.fg("muted", "quota ") + theme.fg("dim", "none");
-  }
+  if (quotas.length === 0) return "";
   const sep = theme.fg("muted", " · ");
   const parts = quotas.map((quota) => {
     if (!quota.ok) {
@@ -1260,8 +1493,14 @@ function renderLastRequest(
     );
   }
   const costText = fmtCost(request.cost, request.billed) || "$0.000";
-  const stallText =
-    request.stallCount > 0
+  const errorText =
+    request.error ??
+    (request.stopReason === "error" || request.stopReason === "aborted"
+      ? request.stopReason
+      : undefined);
+  const statusText = errorText
+    ? `error${errorText === "error" || errorText === "aborted" ? "" : `: ${errorText}`}`
+    : request.stallCount > 0
       ? `${request.stallCount} stall${request.stallCount === 1 ? "" : "s"} (${fmtDuration(request.maxGapMs)})`
       : "no stalls";
   return (
@@ -1274,10 +1513,12 @@ function renderLastRequest(
     theme.fg(costColor(request.cost, request.billed, config), costText) +
     sep +
     theme.fg(
-      request.stallCount > 0
-        ? roleColor(config, "stall", "error")
-        : roleColor(config, "stallNone", "success"),
-      stallText,
+      errorText
+        ? "error"
+        : request.stallCount > 0
+          ? roleColor(config, "stall", "error")
+          : roleColor(config, "stallNone", "success"),
+      statusText,
     )
   );
 }
@@ -1386,6 +1627,12 @@ export default function piFooter(pi: ExtensionAPI): void {
   let quotaPending = false;
   let alertedContext: "none" | "warning" | "error" = "none";
   let alertedBudget = false;
+  let currentSessionId = "";
+  let sessionStartIndex = 0;
+  let latestCtx: ExtensionContext | null = null;
+  const toolStartTimes = new Map<string, number>();
+  const toolTimings: Array<{ tool: string; durationMs: number; at: number }> =
+    [];
 
   const clearGitTimer = () => {
     if (gitTimer) {
@@ -1406,9 +1653,20 @@ export default function piFooter(pi: ExtensionAPI): void {
     quotaPending = true;
     try {
       const keys = readAuthKeys();
+      const auth = readAuthFile();
       const tasks: Promise<QuotaStatus>[] = [];
       if (keys.openrouter) tasks.push(fetchOpenRouterQuota(keys.openrouter));
       if (keys.deepseek) tasks.push(fetchDeepSeekQuota(keys.deepseek));
+      const codexToken = entryToken(auth["openai-codex"]);
+      if (codexToken) tasks.push(fetchCodexQuota(codexToken));
+      const claudeEntry = auth.anthropic;
+      const claudeType =
+        claudeEntry && typeof claudeEntry === "object"
+          ? (claudeEntry as { type?: unknown }).type
+          : undefined;
+      const claudeToken =
+        claudeType !== "api_key" ? entryToken(claudeEntry) : undefined;
+      if (claudeToken) tasks.push(fetchClaudeQuota(claudeToken));
       quotas = tasks.length > 0 ? await Promise.all(tasks) : [];
     } finally {
       quotaPending = false;
@@ -1449,6 +1707,17 @@ export default function piFooter(pi: ExtensionAPI): void {
       if (stream.startAt < earliestStart) earliestStart = stream.startAt;
       if (stream.firstTokenAt !== undefined && ttft === null) {
         ttft = stream.firstTokenAt - stream.startAt;
+      }
+      if (
+        stream.firstTokenAt !== undefined &&
+        !stream.stallAlerted &&
+        now - stream.lastDeltaAt >= config.stallAlertMs
+      ) {
+        stream.stallAlerted = true;
+        latestCtx?.ui.notify(
+          `pi-footer: stream stalled ${fmtDuration(now - stream.lastDeltaAt)}`,
+          "warning",
+        );
       }
     }
 
@@ -1491,6 +1760,13 @@ export default function piFooter(pi: ExtensionAPI): void {
     }
   };
 
+  const getSessionHistory = (): RequestMetrics[] =>
+    history.filter((row, index) =>
+      row.sessionId
+        ? row.sessionId === currentSessionId
+        : index >= sessionStartIndex,
+    );
+
   const refreshGit = async (cwd: string) => {
     if (!cwd) return;
     const next = await readGitStatus(cwd);
@@ -1511,6 +1787,7 @@ export default function piFooter(pi: ExtensionAPI): void {
       key,
       startAt: now,
       lastDeltaAt: now,
+      stallAlerted: false,
       lastTokenAt: now,
       output: usage?.output ?? 0,
       chars: 0,
@@ -1548,7 +1825,7 @@ export default function piFooter(pi: ExtensionAPI): void {
           invalidate() {},
           render(width: number): string[] {
             if (width < 1) return [];
-            const sep = theme.fg("muted", " │ ");
+            const sep = theme.fg("muted", config.separator);
             const innerWidth = Math.max(0, width - 2 * PAD);
             const now = Date.now();
             const active = activeStreams.size > 0;
@@ -1618,8 +1895,10 @@ export default function piFooter(pi: ExtensionAPI): void {
             const currentElapsed = active
               ? (liveElapsedMs ?? lastRequest?.durationMs ?? 0)
               : (lastRequest?.durationMs ?? 0);
+            const scopeHistory =
+              config.statsScope === "session" ? getSessionHistory() : history;
             const stats = computeTelemetryStats(
-              history,
+              scopeHistory,
               now,
               config.statsWindowSec * 1000,
               config.sparklinePoints,
@@ -1660,7 +1939,7 @@ export default function piFooter(pi: ExtensionAPI): void {
               rightParts.push(renderPrice(ctx.model, theme));
             }
             if (config.segments.score) {
-              rightParts.push(renderScore(ctx.model, theme));
+              rightParts.push(renderScore(ctx.model, theme, config));
             }
             if (config.segments.quota) {
               rightParts.push(renderQuota(quotas, theme));
@@ -1790,11 +2069,24 @@ export default function piFooter(pi: ExtensionAPI): void {
     );
   };
 
+  const isErrorRequest = (request: RequestMetrics): boolean =>
+    Boolean(request.error) ||
+    request.stopReason === "error" ||
+    request.stopReason === "aborted";
+
   const statsLines = (ctx: ExtensionContext, trace: boolean): string[] => {
     const totals = getTotals(ctx);
-    const stats = computeTelemetryStats(
+    const now = Date.now();
+    const sessionHistory = getSessionHistory();
+    const allStats = computeTelemetryStats(
       history,
-      Date.now(),
+      now,
+      config.statsWindowSec * 1000,
+      config.sparklinePoints,
+    );
+    const sessionStats = computeTelemetryStats(
+      sessionHistory,
+      now,
       config.statsWindowSec * 1000,
       config.sparklinePoints,
     );
@@ -1813,20 +2105,36 @@ export default function piFooter(pi: ExtensionAPI): void {
       `TPS: ${currentTps} t/s${active ? " (live)" : ""} · TTFT: ${fmtDuration(currentTtft)} · elapsed: ${fmtDuration(currentElapsed)}`,
     );
     lines.push(
-      `Stats: ${stats.count} requests · avg(${config.statsWindowSec}s) ${roundOr(stats.windowAvg, lastTps)} · mean ${roundOr(stats.mean, lastTps)} · p95 ${roundOr(stats.p95, lastTps)}`,
+      `This session: ${sessionStats.count} requests · avg(${config.statsWindowSec}s) ${roundOr(sessionStats.windowAvg, lastTps)} · mean ${roundOr(sessionStats.mean, lastTps)} · p95 ${roundOr(sessionStats.p95, lastTps)} · ${sessionStats.sparkline || "▄"}`,
     );
-    lines.push(`Sparkline: ${stats.sparkline || "▄"}`);
+    lines.push(
+      `All-time: ${allStats.count} requests · avg(${config.statsWindowSec}s) ${roundOr(allStats.windowAvg, lastTps)} · mean ${roundOr(allStats.mean, lastTps)} · p95 ${roundOr(allStats.p95, lastTps)} · ${allStats.sparkline || "▄"}`,
+    );
+    const errors = history.filter(isErrorRequest).length;
+    const sessionErrors = sessionHistory.filter(isErrorRequest).length;
+    lines.push(
+      `Errors: ${sessionErrors}/${sessionHistory.length} this session · ${errors}/${history.length} all-time${lastRequest?.error ? ` · last: ${lastRequest.error}` : ""}`,
+    );
     lines.push(
       `Context: ${fmtTokenCount(usage?.tokens ?? 0)}/${fmtTokenCount(usage?.contextWindow ?? 0)} (${Math.round(usage?.percent ?? 0)}%)`,
     );
     const saved = cacheSavings(totals, resolveModelPrice(ctx.model));
     lines.push(
-      `Session: ↑${fmtTokenCount(totals.input)} ↓${fmtTokenCount(totals.output)} · cache ${Math.round(cacheHitRate(totals) ?? 0)}% · saved $${saved.toFixed(saved >= 10 ? 2 : 3)} · cost ${fmtCost(totals.cost, totals.billed) || "$0.000"}`,
+      `Session usage: ↑${fmtTokenCount(totals.input)} ↓${fmtTokenCount(totals.output)} · cache ${Math.round(cacheHitRate(totals) ?? 0)}% · saved $${saved.toFixed(saved >= 10 ? 2 : 3)} · cost ${fmtCost(totals.cost, totals.billed) || "$0.000"}`,
     );
     if (lastRequest) {
       lines.push(
-        `Last request: #${lastRequest.index} · ${lastRequest.provider}/${lastRequest.model} · thinking ${lastRequest.thinking || "off"} · ${fmtTokenCount(lastRequest.output)} out · ${fmtDuration(lastRequest.generationMs)} generation · ${fmtCost(lastRequest.cost, lastRequest.billed) || "$0.000"} · ${lastRequest.stallCount} stall(s)`,
+        `Last request: #${lastRequest.index} · ${lastRequest.provider}/${lastRequest.model} · thinking ${lastRequest.thinking || "off"} · ${fmtTokenCount(lastRequest.output)} out · ${fmtDuration(lastRequest.generationMs)} generation · ${fmtCost(lastRequest.cost, lastRequest.billed) || "$0.000"} · ${lastRequest.stallCount} stall(s)${isErrorRequest(lastRequest) ? ` · ${lastRequest.stopReason ?? "error"}${lastRequest.error ? `: ${lastRequest.error}` : ""}` : ""}`,
       );
+    }
+    if (toolTimings.length > 0) {
+      lines.push("");
+      lines.push("Slowest tools:");
+      for (const tool of [...toolTimings]
+        .sort((a, b) => b.durationMs - a.durationMs)
+        .slice(0, 5)) {
+        lines.push(`  ${tool.tool} · ${fmtDuration(tool.durationMs)}`);
+      }
     }
     const groups = new Map<string, RequestMetrics[]>();
     for (const request of history) {
@@ -1837,13 +2145,13 @@ export default function piFooter(pi: ExtensionAPI): void {
     }
     if (groups.size > 0) {
       lines.push("");
-      lines.push("TPS by model:");
+      lines.push("TPS by model (all-time):");
       for (const [key, requests] of [...groups.entries()].sort(
         (a, b) => b[1].length - a[1].length,
       )) {
         const groupStats = computeTelemetryStats(
           requests,
-          Date.now(),
+          now,
           config.statsWindowSec * 1000,
           config.sparklinePoints,
         );
@@ -1862,9 +2170,9 @@ export default function piFooter(pi: ExtensionAPI): void {
     } else if (history.length > 0) {
       lines.push("");
       lines.push(`Recent requests (${history.length} total):`);
-      for (const request of history.slice(-50)) {
+      for (const request of history.slice(-100)) {
         lines.push(
-          `  #${request.index} ${request.provider}/${request.model} · ${request.tps ?? 0} t/s · ttft ${fmtDuration(request.ttftMs ?? request.durationMs)} · ${fmtTokenCount(request.output)} out · ${fmtDuration(request.durationMs)} · ${fmtCost(request.cost, request.billed) || "$0.000"}${request.stallCount > 0 ? ` · ${request.stallCount} stall(s)` : ""}`,
+          `  #${request.index} ${request.provider}/${request.model} · ${request.tps ?? 0} t/s · ttft ${fmtDuration(request.ttftMs ?? request.durationMs)} · ${fmtTokenCount(request.output)} out · ${fmtDuration(request.durationMs)} · ${fmtCost(request.cost, request.billed) || "$0.000"}${request.stallCount > 0 ? ` · ${request.stallCount} stall(s)` : ""}${isErrorRequest(request) ? ` · ERROR ${request.stopReason ?? ""}${request.error ? `: ${request.error}` : ""}` : ""}`,
         );
       }
     }
@@ -1877,9 +2185,10 @@ export default function piFooter(pi: ExtensionAPI): void {
     const rate = cacheHitRate(totals);
     const price = resolveModelPrice(ctx.model);
     const saved = cacheSavings(totals, price);
-    const benchmark = resolveBenchmark(ctx.model);
+    const benchmark = resolveBenchmark(ctx.model, config);
+    const sessionHistory = getSessionHistory();
     const lines = [
-      `Model: ${ctx.model ? `${ctx.model.provider}/${modelLabel(ctx.model)}` : "unknown"} · thinking ${pi.getThinkingLevel?.() ?? "off"} · score ${benchmark === undefined ? "n/a" : Math.round(benchmark)}`,
+      `Model: ${ctx.model ? `${ctx.model.provider}/${modelLabel(ctx.model)}` : "unknown"} · thinking ${pi.getThinkingLevel?.() ?? "off"}${benchmark === undefined ? "" : ` · score ${Math.round(benchmark)}`}`,
       `Price: ${fmtPrice(price) || "unknown"} (USD per 1M input/output tokens)`,
       `Context: ${fmtTokenCount(usage?.tokens ?? 0)}/${fmtTokenCount(usage?.contextWindow ?? 0)} (${Math.round(usage?.percent ?? 0)}%)`,
       `Tokens: ↑${fmtTokenCount(totals.input)} ↓${fmtTokenCount(totals.output)} · cache read ${fmtTokenCount(totals.cacheRead)} · cache write ${fmtTokenCount(totals.cacheWrite)} · hit ${Math.round(rate ?? 0)}%`,
@@ -1897,7 +2206,7 @@ export default function piFooter(pi: ExtensionAPI): void {
           );
         } else if (quota.percent !== null) {
           lines.push(
-            `  ${quota.provider}: ${Math.round(quota.percent)}% used · $${(quota.used ?? 0).toFixed(2)} used · limit $${(quota.limit ?? 0).toFixed(2)} · $${(quota.remaining ?? 0).toFixed(2)} left`,
+            `  ${quota.provider}: ${Math.round(quota.percent)}% used${quota.used !== undefined ? ` · $${quota.used.toFixed(2)} used` : ""}${quota.limit !== undefined ? ` · limit $${quota.limit.toFixed(2)}` : ""}${quota.remaining !== undefined ? ` · $${quota.remaining.toFixed(2)} left` : ""}${quota.reset ? ` · reset ${quota.reset}` : ""}`,
           );
         } else if (quota.balance !== undefined) {
           lines.push(
@@ -1919,8 +2228,21 @@ export default function piFooter(pi: ExtensionAPI): void {
       }
     }
     lines.push("");
+    const now = Date.now();
+    const allStats = computeTelemetryStats(
+      history,
+      now,
+      config.statsWindowSec * 1000,
+      config.sparklinePoints,
+    );
+    const sessionStats = computeTelemetryStats(
+      sessionHistory,
+      now,
+      config.statsWindowSec * 1000,
+      config.sparklinePoints,
+    );
     lines.push(
-      `TPS stats: ${history.length} tracked · current ${liveTps ?? lastRequest?.tps ?? 0} t/s · sparkline ${computeTelemetryStats(history, Date.now(), config.statsWindowSec * 1000, config.sparklinePoints).sparkline || "▄"}`,
+      `TPS stats: session ${sessionStats.count} tracked · ${sessionStats.sparkline || "▄"} · all-time ${allStats.count} tracked · ${allStats.sparkline || "▄"} · current ${liveTps ?? lastRequest?.tps ?? 0} t/s`,
     );
     return lines;
   };
@@ -1929,6 +2251,8 @@ export default function piFooter(pi: ExtensionAPI): void {
 
   pi.on("session_start", (_event, ctx) => {
     currentCwd = ctx.cwd;
+    latestCtx = ctx;
+    currentSessionId = ctx.sessionManager.getSessionId();
     config = loadConfig();
     invalidateTotals();
     gitStatus = null;
@@ -1938,6 +2262,7 @@ export default function piFooter(pi: ExtensionAPI): void {
         ...loadHistoryFile(historyFilePath(config), config.maxHistory),
       );
     }
+    sessionStartIndex = history.length;
     lastRequest = history[history.length - 1] ?? null;
     turnRequestStart = history.length;
     nextRequestIndex = lastRequest ? lastRequest.index + 1 : 1;
@@ -1949,8 +2274,13 @@ export default function piFooter(pi: ExtensionAPI): void {
     alertedContext = "none";
     alertedBudget = false;
     activeStreams.clear();
+    toolStartTimes.clear();
+    toolTimings.length = 0;
     stopTpsTicker();
     void refreshGit(currentCwd);
+    void refreshModelCatalog().then((updated: boolean) => {
+      if (updated) requestRender?.();
+    });
 
     clearGitTimer();
     gitTimer = setInterval(() => {
@@ -1979,6 +2309,7 @@ export default function piFooter(pi: ExtensionAPI): void {
   });
 
   pi.on("message_start", (event, ctx) => {
+    latestCtx = ctx;
     if (event.message.role !== "assistant") return;
     const now = Date.now();
     const key = messageKey(event.message);
@@ -2022,6 +2353,7 @@ export default function piFooter(pi: ExtensionAPI): void {
       }
       stream.lastDeltaAt = now;
       stream.lastTokenAt = now;
+      stream.stallAlerted = false;
     }
     const providerOutput = partialOutput(
       event.assistantMessageEvent,
@@ -2043,6 +2375,7 @@ export default function piFooter(pi: ExtensionAPI): void {
   });
 
   pi.on("message_end", (event, ctx) => {
+    latestCtx = ctx;
     if (event.message.role !== "assistant") return;
     const now = Date.now();
     const key = messageKey(event.message);
@@ -2101,6 +2434,8 @@ export default function piFooter(pi: ExtensionAPI): void {
       maxGapMs: stream?.maxGapMs ?? 0,
       stallCount: stream?.gaps.length ?? 0,
       timeline: stream?.timeline ?? [],
+      stopReason: message.stopReason,
+      error: message.errorMessage,
     };
 
     activeStreams.delete(key);
@@ -2126,6 +2461,7 @@ export default function piFooter(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_end", (_event, ctx) => {
+    latestCtx = ctx;
     stopTpsTicker();
     activeStreams.clear();
     invalidateTotals();
@@ -2235,7 +2571,25 @@ export default function piFooter(pi: ExtensionAPI): void {
     requestRender?.();
   });
 
-  pi.on("tool_execution_end", async (_event, ctx) => {
+  pi.on("tool_execution_start", (event) => {
+    toolStartTimes.set(event.toolCallId, Date.now());
+  });
+
+  pi.on("tool_execution_end", async (event, ctx) => {
+    latestCtx = ctx;
+    const started = toolStartTimes.get(event.toolCallId);
+    toolStartTimes.delete(event.toolCallId);
+    const durationMs =
+      event.durationMs ??
+      (started !== undefined ? Math.max(0, Date.now() - started) : undefined);
+    if (durationMs !== undefined && Number.isFinite(durationMs)) {
+      toolTimings.push({
+        tool: event.toolName,
+        durationMs,
+        at: Date.now(),
+      });
+      if (toolTimings.length > 200) toolTimings.shift();
+    }
     invalidateTotals();
     await refreshGit(ctx.cwd);
     requestRender?.();
@@ -2291,6 +2645,7 @@ export default function piFooter(pi: ExtensionAPI): void {
         `${config.persistHistory ? "[x]" : "[ ]"} persistHistory`,
         `${config.tpsSmoothing ? "[x]" : "[ ]"} tpsSmoothing`,
         `${config.contextAlerts ? "[x]" : "[ ]"} contextAlerts`,
+        `${config.statsScope === "session" ? "[x]" : "[ ]"} statsScope(session)`,
         "reload config",
         "done",
       ];
@@ -2314,6 +2669,8 @@ export default function piFooter(pi: ExtensionAPI): void {
         config.tpsSmoothing = !config.tpsSmoothing;
       else if (label === "contextAlerts")
         config.contextAlerts = !config.contextAlerts;
+      else if (label.startsWith("statsScope"))
+        config.statsScope = config.statsScope === "session" ? "all" : "session";
       else {
         const key = label as keyof FooterSegments;
         if (key in config.segments) {
@@ -2326,9 +2683,99 @@ export default function piFooter(pi: ExtensionAPI): void {
     }
   };
 
+  const historyLines = (limit: number): string[] => {
+    const rows = history.slice(-Math.max(1, limit));
+    if (rows.length === 0) return ["No requests tracked yet."];
+    return [
+      `Showing last ${rows.length} of ${history.length} requests:`,
+      ...rows.map((request) => {
+        const status = isErrorRequest(request)
+          ? `ERROR ${request.stopReason ?? ""}${request.error ? `: ${request.error}` : ""}`
+          : (request.stopReason ?? "ok");
+        return `  #${request.index} ${request.provider}/${request.model} · ${request.tps ?? 0} t/s · ttft ${fmtDuration(request.ttftMs ?? request.durationMs)} · ${fmtTokenCount(request.output)} out · ${fmtDuration(request.durationMs)} · ${fmtCost(request.cost, request.billed) || "$0.000"} · ${request.stallCount} stall(s) · ${status}${request.sessionId ? ` · ${request.sessionId}` : ""}`;
+      }),
+    ];
+  };
+
+  const csvCell = (value: unknown): string => {
+    const text = value === null || value === undefined ? "" : String(value);
+    return /[",\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+  };
+
+  const exportTelemetry = (
+    format: "jsonl" | "csv" | "md",
+    target: string,
+  ): number => {
+    let payload: string;
+    if (format === "jsonl") {
+      payload = history.map((row) => serializeMetrics(row)).join("\n");
+      if (payload) payload += "\n";
+    } else if (format === "csv") {
+      const columns: Array<keyof RequestMetrics> = [
+        "index",
+        "sessionId",
+        "startedAt",
+        "endedAt",
+        "durationMs",
+        "generationMs",
+        "ttftMs",
+        "provider",
+        "model",
+        "thinking",
+        "input",
+        "output",
+        "cacheRead",
+        "cacheWrite",
+        "cost",
+        "billed",
+        "tps",
+        "stallCount",
+        "maxGapMs",
+        "stopReason",
+        "error",
+      ];
+      const rows = [
+        columns.join(","),
+        ...history.map((request) =>
+          columns.map((column) => csvCell(request[column])).join(","),
+        ),
+      ];
+      payload = `${rows.join("\n")}\n`;
+    } else {
+      const rows = [
+        "| # | Time | Provider/Model | TPS | TTFT | Elapsed | Out | Cost | Stalls | Status |",
+        "|---:|---|---|---:|---:|---:|---:|---:|---:|---|",
+        ...history.map((request) => {
+          const status = isErrorRequest(request)
+            ? `ERROR ${request.stopReason ?? ""}${request.error ? `: ${request.error}` : ""}`
+            : (request.stopReason ?? "ok");
+          return `| ${request.index} | ${new Date(request.endedAt).toISOString()} | ${request.provider}/${request.model} | ${request.tps ?? 0} | ${fmtDuration(request.ttftMs ?? request.durationMs)} | ${fmtDuration(request.durationMs)} | ${fmtTokenCount(request.output)} | ${fmtCost(request.cost, request.billed) || "$0.000"} | ${request.stallCount} | ${status.replaceAll("|", "\\|")} |`;
+        }),
+      ];
+      payload = `${rows.join("\n")}\n`;
+    }
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, payload, "utf8");
+    return history.length;
+  };
+
+  const installedVersion = (): string => {
+    try {
+      const raw = readFileSync(
+        new URL("../package.json", import.meta.url),
+        "utf8",
+      );
+      const parsed = JSON.parse(raw) as { version?: string };
+      return parsed.version ?? "unknown";
+    } catch {
+      return "unknown";
+    }
+  };
+
   const applyPreset = (name: string): string[] | null => {
     const presets: Record<string, (keyof FooterSegments)[]> = {
       minimal: ["model", "thinking", "context"],
+      compact: ["model", "context", "cost", "tps", "quota"],
       standard: Object.keys(DEFAULT_SEGMENTS) as (keyof FooterSegments)[],
       verbose: Object.keys(DEFAULT_SEGMENTS) as (keyof FooterSegments)[],
       performance: [
@@ -2408,7 +2855,7 @@ export default function piFooter(pi: ExtensionAPI): void {
         const selected = applyPreset(arg.toLowerCase());
         if (!selected) {
           ctx.ui.notify(
-            "Usage: /footer preset minimal|standard|verbose|performance",
+            "Usage: /footer preset minimal|compact|standard|verbose|performance",
             "warning",
           );
           return;
@@ -2418,8 +2865,53 @@ export default function piFooter(pi: ExtensionAPI): void {
         ctx.ui.notify(`pi-footer preset applied: ${arg.toLowerCase()}`, "info");
         return;
       }
+      if (action === "history") {
+        const limit = Math.max(1, Math.min(500, Number(arg) || 50));
+        await showDetails(ctx, "pi-footer history", historyLines(limit));
+        return;
+      }
+      if (action === "clear-history") {
+        history.length = 0;
+        lastRequest = null;
+        nextRequestIndex = 1;
+        sessionStartIndex = 0;
+        turnRequestStart = 0;
+        liveTps = null;
+        liveTtftMs = null;
+        liveElapsedMs = null;
+        if (config.persistHistory) {
+          rewriteHistoryFile(historyFilePath(config), []);
+        }
+        requestRender?.();
+        ctx.ui.notify("pi-footer history cleared", "info");
+        return;
+      }
+      if (action === "version") {
+        const local = installedVersion();
+        let latest = "unknown";
+        try {
+          const response = await fetch(
+            "https://registry.npmjs.org/@chneau/pi-footer/latest",
+            { signal: AbortSignal.timeout(5000) },
+          );
+          if (response.ok) {
+            const data = (await response.json()) as { version?: string };
+            latest = data.version ?? "unknown";
+          }
+        } catch {
+          // Offline or registry unavailable.
+        }
+        await showDetails(ctx, "pi-footer version", [
+          `Installed: ${local}`,
+          `Latest on npm: ${latest}`,
+          local === latest
+            ? "Up to date."
+            : "Update with: pi update npm:@chneau/pi-footer",
+        ]);
+        return;
+      }
       ctx.ui.notify(
-        "Usage: /footer [menu|toggle|reload|path|preset minimal|standard|verbose|performance]",
+        "Usage: /footer [menu|toggle|reload|path|preset minimal|compact|standard|verbose|performance|history [n]|clear-history|version]",
         "info",
       );
     },
@@ -2440,17 +2932,31 @@ export default function piFooter(pi: ExtensionAPI): void {
 
   pi.registerCommand("tps-export", {
     description:
-      "Export request telemetry as JSONL (default ~/.pi/agent/pi-footer-requests.jsonl)",
+      "Export request telemetry as JSONL, CSV, or Markdown (default jsonl)",
     handler: async (args, ctx) => {
+      const trimmed = (args || "").trim();
+      const [first = "", ...rest] = trimmed.split(/\s+/);
+      const lower = first.toLowerCase();
+      const format: "jsonl" | "csv" | "md" =
+        lower === "csv" || lower === "md" || lower === "markdown"
+          ? lower === "csv"
+            ? "csv"
+            : "md"
+          : "jsonl";
+      const explicitPath =
+        format === "jsonl" && (first === "jsonl" || lower === "jsonl")
+          ? rest.join(" ").trim()
+          : format === "jsonl"
+            ? trimmed
+            : rest.join(" ").trim();
+      const extension = format === "md" ? "md" : format;
       const target =
-        (args || "").trim() ||
-        join(homedir(), ".pi", "agent", "pi-footer-requests.jsonl");
+        explicitPath ||
+        join(homedir(), ".pi", "agent", `pi-footer-requests.${extension}`);
       try {
-        mkdirSync(dirname(target), { recursive: true });
-        const payload = history.map((row) => JSON.stringify(row)).join("\n");
-        writeFileSync(target, payload ? `${payload}\n` : "", "utf8");
+        const count = exportTelemetry(format, target);
         ctx.ui.notify(
-          `Exported ${history.length} request(s) to ${target}`,
+          `Exported ${count} request(s) as ${format.toUpperCase()} to ${target}`,
           "info",
         );
       } catch (error) {

@@ -13,32 +13,37 @@ Everything below is enabled by default and configurable in `~/.pi/agent/pi-foote
 - **Footer layout**: wraps by default, optional single-line mode
 - **Mode and extension statuses**: `plan`/`phase` on the left, all `ctx.ui.setStatus()` values on the right
 - **Location**: home-shortened cwd (toggle full path), session name, git branch with dirty `*` and `+staged ~unstaged ?untracked ↑ahead ↓behind` markers
-- **Model info**: provider/model, thinking level, model price (`input/output` USD per 1M tokens from the model or cached `models.dev` data), optional benchmark score when present in cached catalog data
+- **Model info**: provider/model, thinking level, model price (`input/output` USD per 1M tokens from the model or cached `models.dev` data), auto-refreshed `models.dev` catalog cache (24h), optional benchmark score from catalog data or `benchmarks` config (hidden when unknown)
 - **Context**: `[used/total · pct%]`, color thresholds, and a `████░░░░` usage bar
 - **Session usage**: `↑input ↓output`, cache hit rate plus `R`/`W` cache read/write tokens, **cache savings** estimate, cost (`~` marks catalog estimates)
 - **Live TPS**: sliding-window tokens per second during streaming, provider-reported output or `chars/4` fallback, optional EMA smoothing, speed color tiers (fast/medium/slow)
 - **TTFT**: time to first token, live and retained after the request
-- **TPS stats**: rolling 60s average, all-time mean, p95, and a sparkline of the last 12 requests
+- **TPS stats**: rolling 60s average, mean, p95, and sparkline split into **this session** vs **all-time** (`statsScope` selects the footer view)
 - **Elapsed time**: live elapsed time while streaming and last request duration
 - **Last request**: output tokens, cost, stall count and max stall duration
-- **Stall diagnostics**: gaps of at least 500ms between deltas are counted and timed
-- **Quota bars**: polls OpenRouter (`/api/v1/key`) and DeepSeek (`/user/balance`) using keys from `~/.pi/agent/auth.json` or env vars, showing usage percent/bar/remaining or balance
+- **Stall diagnostics**: gaps of at least 500ms between deltas are counted and timed, plus a live stall alert after `stallAlertMs`
+- **Error telemetry**: failed/aborted requests are recorded with stop reason/error, shown in history/stats, and tracked as error counts
+- **Tool timing**: slowest tool calls are tracked and shown in `/tps`
+- **Quota bars**: polls OpenRouter, DeepSeek, OpenAI Codex, and Claude OAuth when credentials exist, showing usage percent/bar/remaining/balance/reset (hidden when none configured)
 - **Alerts**: context warning/error toast thresholds and optional session budget alert
-- **Persistence**: request telemetry auto-saves to `~/.pi/agent/pi-footer-history.jsonl` and reloads on session start, so stats survive restarts
-- **Per-turn notification**: after each agent turn, a semantic-colored summary with tokens, throughput, TTFT, elapsed, cost, stalls, provider/model and thinking level
+- **Persistence**: request telemetry auto-saves to `~/.pi/agent/pi-footer-history.jsonl` and reloads on session start, so stats survive restarts; persisted timelines are compacted
+- **Per-turn notification**: optional summary toast (`notifyOnTurn`, default off) with semantic colors for tokens, throughput, TTFT, elapsed, cost, stalls, provider/model and thinking level
 - **Color customization**: override metric colors through `colors` in config
-- **Telemetry history**: up to 500 requests retained for stats and export
+- **Telemetry history**: up to 500 requests retained for stats and export (JSONL, CSV, Markdown)
 - **Clock**: local `HH:MM`
 - **Commands**:
   - `/footer` — settings menu to toggle every segment, wrap, full path, notifications, persistence, smoothing, context alerts, reload config
   - `/footer toggle` — switch between pi-footer and Pi's built-in footer
   - `/footer reload` — reload `~/.pi/agent/pi-footer.json`
   - `/footer path` — toggle home-shortened path vs full path
-  - `/footer preset minimal|standard|verbose|performance`
-  - `/tps` — scrollable detailed stats overlay: current TPS, TTFT, elapsed, aggregates, sparkline, context, session totals, cache savings, per-model TPS breakdown, recent requests
+  - `/footer preset minimal|compact|standard|verbose|performance`
+  - `/footer history [n]` — scrollable request history (default 50)
+  - `/footer clear-history` — clear in-memory and persisted history
+  - `/footer version` — installed version + latest npm version/update hint
+  - `/tps` — scrollable detailed stats overlay: current TPS, TTFT, elapsed, session vs all-time stats, errors, slowest tools, context, usage, cache savings, per-model TPS breakdown, recent requests
   - `/tps trace` — ASCII waterfall timeline of the last request plus stall diagnostics
-  - `/tps-export [path]` — export request telemetry as JSONL (default `~/.pi/agent/pi-footer-requests.jsonl`)
-  - `/usage` — session usage overlay: model, price, benchmark, context, tokens, cache, savings, cost, quota details, per-model breakdown, TPS stats
+  - `/tps-export [jsonl|csv|md] [path]` — export telemetry (default `~/.pi/agent/pi-footer-requests.<ext>`)
+  - `/usage` — session usage overlay: model, price, benchmark, context, tokens, cache, savings, cost, quota details, per-model breakdown, session/all-time TPS stats
 
 ## Install
 
@@ -106,13 +111,17 @@ Optional config lives at `~/.pi/agent/pi-footer.json` (override path with `PI_FO
   "sparklinePoints": 12,
   "stallThresholdMs": 500,
   "maxHistory": 500,
-  "notifyOnTurn": true,
+  "notifyOnTurn": false,
   "persistHistory": true,
   "historyPath": "",
   "budgetLimitUsd": 0,
   "contextAlerts": true,
   "quotaPollMs": 60000,
-  "colors": {}
+  "colors": {},
+  "statsScope": "all",
+  "separator": " │ ",
+  "benchmarks": {},
+  "stallAlertMs": 5000
 }
 ```
 
@@ -124,11 +133,15 @@ Optional config lives at `~/.pi/agent/pi-footer.json` (override path with `PI_FO
 - `statsWindowSec` / `sparklinePoints` — rolling average window and sparkline length
 - `stallThresholdMs` — delta gap that counts as a stall
 - `maxHistory` — retained request count
-- `notifyOnTurn` — show a summary toast after each agent turn
+- `notifyOnTurn` — show a summary toast after each agent turn (default off to reduce noise)
 - `persistHistory` / `historyPath` — auto-save/load request history; empty path uses `~/.pi/agent/pi-footer-history.jsonl`
 - `budgetLimitUsd` — optional session cost alert threshold (`0` disables)
 - `contextAlerts` — toast when context crosses warning/error thresholds
-- `quotaPollMs` — quota polling interval; keys are read from `~/.pi/agent/auth.json` or `OPENROUTER_API_KEY` / `DEEPSEEK_API_KEY`
+- `quotaPollMs` — quota polling interval; keys are read from `~/.pi/agent/auth.json` or `OPENROUTER_API_KEY` / `DEEPSEEK_API_KEY`; OAuth entries for `openai-codex` and `anthropic` are also used
+- `statsScope` — `all` (default) or `session` for footer TPS stats; `/tps` shows both
+- `separator` — footer segment separator (default `" │ "`)
+- `benchmarks` — map of model ids/`provider/model` to benchmark scores, shown in the `score` segment
+- `stallAlertMs` — stream stall alert threshold in ms (default 5000)
 - `colors` — override semantic colors. Roles: `input`, `output`, `cacheGood`, `cacheWarn`, `cacheBad`, `costBilled`, `costEstimate`, `costOverBudget`, `fast`, `medium`, `slow`, `latencyGood`, `latencyWarn`, `latencyBad`, `durationGood`, `durationWarn`, `durationBad`, `stall`, `stallNone`. Values are Pi theme color tokens (`success`, `warning`, `error`, `accent`, `muted`, `dim`) or theme colors accepted by `theme.fg()`.
 
 Example:
@@ -159,3 +172,11 @@ bun run all
 ```
 
 `bun run all` upgrades dependencies and runs the full check suite (clean, format, lint, unused exports, and typecheck). CI runs `bun run check`, `bun test`, and `bun run typecheck` on every push and PR.
+
+Release with:
+
+```bash
+bun run release patch   # or minor / major / explicit x.y.z
+```
+
+This bumps `package.json`, commits, tags `vX.Y.Z`, pushes, and triggers the trusted-publishing GitHub Actions workflow, which publishes to npm with provenance and creates a GitHub release.

@@ -386,6 +386,8 @@ export interface RequestMetrics {
   maxGapMs: number;
   stallCount: number;
   timeline: RequestTimelineBucket[];
+  stopReason?: string;
+  error?: string;
 }
 
 export interface TelemetryStats {
