@@ -1,6 +1,6 @@
 {
   "name": "@chneau/pi-footer",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Full-featured custom footer and telemetry meter for the Pi coding agent: TPS/TTFT stats, persistence, quotas, cache savings, alerts, and more.",
   "type": "module",
   "main": "src/index.ts",
