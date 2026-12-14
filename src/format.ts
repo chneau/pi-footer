@@ -95,15 +95,17 @@ export function fmtCost(cost: number, billed: boolean): string {
 }
 
 /**
- * Live tokens-per-second. Requires at least 1s of generation time so provider
- * usage lumps (e.g. reasoning tokens) do not produce wild spikes.
+ * Tokens-per-second. Live TPS uses the default 1s floor so provider usage lumps
+ * (e.g. reasoning tokens) do not produce wild spikes. Final TPS for quick
+ * responses can pass a shorter floor.
  */
 export function computeTps(
   totalOutput: number,
   elapsedSec: number,
+  minElapsed = 1,
 ): number | null {
   if (!Number.isFinite(totalOutput) || totalOutput <= 0) return null;
-  if (!Number.isFinite(elapsedSec) || elapsedSec < 1) return null;
+  if (!Number.isFinite(elapsedSec) || elapsedSec < minElapsed) return null;
   return Math.round(totalOutput / elapsedSec);
 }
 

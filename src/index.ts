@@ -675,8 +675,11 @@ export default function piFooter(pi: ExtensionAPI): void {
         stream.output = stream.chars / 4;
       const endAt = Date.now();
       const first = stream.firstTokenAt ?? stream.startAt;
+      // Final rate may be computed from shorter windows than live TPS; the
+      // 0.25s floor still avoids dividing by a near-zero duration. Live TPS
+      // keeps the 1s floor to avoid provider usage-lump spikes.
       const elapsedSec = (endAt - first) / 1000;
-      const rate = computeTps(stream.output, elapsedSec);
+      const rate = computeTps(stream.output, elapsedSec, 0.25);
       if (rate !== null) liveTps = rate;
       if (stream.firstTokenAt !== undefined)
         lastTtftMs = stream.firstTokenAt - stream.startAt;

@@ -37,6 +37,11 @@ describe("computeTps", () => {
     expect(computeTps(50, 1)).toBe(50);
     expect(computeTps(120, 2.5)).toBe(48);
   });
+
+  test("allows a shorter floor for final rate on quick responses", () => {
+    expect(computeTps(30, 0.5, 0.25)).toBe(60);
+    expect(computeTps(30, 0.1, 0.25)).toBeNull();
+  });
 });
 
 describe("computeSessionTotals", () => {
