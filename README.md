@@ -9,7 +9,7 @@ A full-featured, standalone custom footer and telemetry meter for the [Pi coding
  last 450 out · $0.001 · no stalls │ mcp 3/3 │ 14:05
 ```
 
-Nothing disappears after a hold period: TPS, TTFT, elapsed, and last-request telemetry remain visible until the next request replaces them. The footer wraps by default so every segment is visible.
+Nothing disappears after a hold period: TPS, TTFT, elapsed, and last-request telemetry remain visible until the next request replaces them. When a live value is not available yet, the footer falls back to the latest recorded value instead of showing a dash or blank. The footer wraps by default so every segment is visible.
 
 ## Features
 

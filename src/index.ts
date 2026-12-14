@@ -412,12 +412,16 @@ function renderContext(
   theme: Theme,
   config: FooterConfig,
 ): string {
-  if (!usage || usage.percent == null || !usage.contextWindow) return "";
-  const pct = Math.max(0, Math.min(100, Math.round(usage.percent)));
+  const contextWindow = usage?.contextWindow ?? 0;
+  const hasPercent = usage?.percent != null;
+  const rawPct = hasPercent ? (usage?.percent ?? 0) : 0;
+  const pct = Math.max(0, Math.min(100, Math.round(rawPct)));
   const used =
-    typeof usage.tokens === "number"
+    typeof usage?.tokens === "number"
       ? usage.tokens
-      : Math.round((usage.percent / 100) * usage.contextWindow);
+      : hasPercent && contextWindow > 0
+        ? Math.round((rawPct / 100) * contextWindow)
+        : 0;
   const pctColor =
     pct >= config.contextThresholds.error
       ? "error"
@@ -427,7 +431,7 @@ function renderContext(
   return (
     theme.fg("muted", "[") +
     theme.fg("success", fmtTokenCount(used)) +
-    theme.fg("muted", `/${fmtTokenCount(usage.contextWindow)} · `) +
+    theme.fg("muted", `/${fmtTokenCount(contextWindow)} · `) +
     theme.fg(pctColor, `${pct}%`) +
     theme.fg("muted", "]")
   );
@@ -438,9 +442,9 @@ function renderContextBar(
   theme: Theme,
   config: FooterConfig,
 ): string {
-  if (!usage || usage.percent == null) return "";
-  const bar = contextBar(usage.percent, 8);
-  const pct = Math.max(0, Math.min(100, usage.percent));
+  const rawPercent = usage?.percent ?? 0;
+  const bar = contextBar(rawPercent, 8);
+  const pct = Math.max(0, Math.min(100, rawPercent));
   const color =
     pct >= config.contextThresholds.error
       ? "error"
@@ -529,8 +533,7 @@ function renderTokens(totals: SessionTotals, theme: Theme): string {
 
 function renderCache(totals: SessionTotals, theme: Theme): string {
   const rate = cacheHitRate(totals);
-  if (rate === null) return theme.fg("dim", "cache —");
-  const pieces = [`cache ${Math.round(rate)}%`];
+  const pieces = [`cache ${Math.round(rate ?? 0)}%`];
   if (totals.cacheRead > 0 || totals.cacheWrite > 0) {
     pieces.push(
       `R${fmtTokenCount(totals.cacheRead)} W${fmtTokenCount(totals.cacheWrite)}`,
@@ -550,7 +553,7 @@ function renderPrice(
   const price = fmtPrice(
     model?.cost as { input?: number; output?: number } | undefined,
   );
-  return price ? theme.fg("dim", `price ${price}`) : "";
+  return theme.fg("dim", `price ${price || "unknown"}`);
 }
 
 function renderClock(now: Date, theme: Theme): string {
@@ -590,10 +593,11 @@ function renderStatuses(
   };
 }
 
-function roundOrDash(value: number | null | undefined): string {
-  return value === null || value === undefined || !Number.isFinite(value)
-    ? "—"
-    : `${Math.round(value)}`;
+function roundOr(value: number | null | undefined, fallback = 0): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return `${Math.round(fallback)}`;
+  }
+  return `${Math.round(value)}`;
 }
 
 function renderTps(
@@ -601,7 +605,8 @@ function renderTps(
   theme: Theme,
   config: FooterConfig,
 ): string {
-  const tier = speedTier(tps, config.tpsThresholds);
+  const value = tps ?? 0;
+  const tier = value > 0 ? speedTier(value, config.tpsThresholds) : "none";
   const color =
     tier === "fast"
       ? "success"
@@ -610,14 +615,16 @@ function renderTps(
         : tier === "slow"
           ? "error"
           : "dim";
-  return theme.fg(color, tps === null ? "— t/s" : `${tps} t/s`);
+  return theme.fg(color, `${value} t/s`);
 }
 
 function renderLastRequest(
   request: RequestMetrics | null,
   theme: Theme,
 ): string {
-  if (!request) return theme.fg("dim", "last —");
+  if (!request) {
+    return theme.fg("dim", "last 0 out · $0.000 · no stalls");
+  }
   const pieces = [
     `${fmtTokenCount(request.output)} out`,
     fmtCost(request.cost, request.billed) || "$0.000",
@@ -918,13 +925,16 @@ export default function piFooter(pi: ExtensionAPI): void {
               .filter(Boolean)
               .join(sep);
 
-            const currentTps = active ? liveTps : (lastRequest?.tps ?? null);
+            const lastTps = lastRequest?.tps ?? 0;
+            const currentTps = active
+              ? (liveTps ?? lastRequest?.tps ?? 0)
+              : lastTps;
             const currentTtft = active
-              ? liveTtftMs
-              : (lastRequest?.ttftMs ?? null);
+              ? (liveTtftMs ?? lastRequest?.ttftMs ?? 0)
+              : (lastRequest?.ttftMs ?? 0);
             const currentElapsed = active
-              ? liveElapsedMs
-              : (lastRequest?.durationMs ?? null);
+              ? (liveElapsedMs ?? lastRequest?.durationMs ?? 0)
+              : (lastRequest?.durationMs ?? 0);
             const stats = computeTelemetryStats(
               history,
               now,
@@ -934,9 +944,9 @@ export default function piFooter(pi: ExtensionAPI): void {
 
             const statsParts = config.segments.tpsStats
               ? [
-                  theme.fg("muted", `avg ${roundOrDash(stats.windowAvg)}`),
-                  theme.fg("muted", `μ ${roundOrDash(stats.mean)}`),
-                  theme.fg("muted", `p95 ${roundOrDash(stats.p95)}`),
+                  theme.fg("muted", `avg ${roundOr(stats.windowAvg, lastTps)}`),
+                  theme.fg("muted", `μ ${roundOr(stats.mean, lastTps)}`),
+                  theme.fg("muted", `p95 ${roundOr(stats.p95, lastTps)}`),
                 ].join(theme.fg("muted", " · "))
               : "";
 
@@ -951,33 +961,25 @@ export default function piFooter(pi: ExtensionAPI): void {
               rightParts.push(renderCost(totals, theme));
             }
             if (config.segments.price) {
-              const price = renderPrice(ctx.model, theme);
-              if (price) rightParts.push(price);
+              rightParts.push(renderPrice(ctx.model, theme));
             }
             if (config.segments.tps) {
               rightParts.push(renderTps(currentTps, theme, config));
             }
             if (config.segments.ttft) {
               rightParts.push(
-                theme.fg(
-                  "dim",
-                  currentTtft === null
-                    ? "ttft —"
-                    : `ttft ${fmtDuration(currentTtft)}`,
-                ),
+                theme.fg("dim", `ttft ${fmtDuration(currentTtft)}`),
               );
             }
             if (statsParts) rightParts.push(statsParts);
             if (config.segments.sparkline) {
-              rightParts.push(theme.fg("dim", stats.sparkline || "spark —"));
+              rightParts.push(theme.fg("dim", stats.sparkline || "▄"));
             }
             if (config.segments.elapsed) {
               rightParts.push(
                 theme.fg(
                   active ? "accent" : "dim",
-                  currentElapsed === null
-                    ? "elapsed —"
-                    : `elapsed ${fmtDuration(currentElapsed)}`,
+                  `elapsed ${fmtDuration(currentElapsed)}`,
                 ),
               );
             }
@@ -1058,25 +1060,26 @@ export default function piFooter(pi: ExtensionAPI): void {
     const usage = ctx.getContextUsage();
     const lines: string[] = [];
     const active = activeStreams.size > 0;
-    const currentTps = active ? liveTps : (lastRequest?.tps ?? null);
-    const currentTtft = active ? liveTtftMs : (lastRequest?.ttftMs ?? null);
+    const lastTps = lastRequest?.tps ?? 0;
+    const currentTps = active ? (liveTps ?? lastRequest?.tps ?? 0) : lastTps;
+    const currentTtft = active
+      ? (liveTtftMs ?? lastRequest?.ttftMs ?? 0)
+      : (lastRequest?.ttftMs ?? 0);
     const currentElapsed = active
-      ? liveElapsedMs
-      : (lastRequest?.durationMs ?? null);
+      ? (liveElapsedMs ?? lastRequest?.durationMs ?? 0)
+      : (lastRequest?.durationMs ?? 0);
     lines.push(
-      `TPS: ${currentTps === null ? "—" : currentTps} t/s${active ? " (live)" : ""} · TTFT: ${fmtDuration(currentTtft)} · elapsed: ${fmtDuration(currentElapsed)}`,
+      `TPS: ${currentTps} t/s${active ? " (live)" : ""} · TTFT: ${fmtDuration(currentTtft)} · elapsed: ${fmtDuration(currentElapsed)}`,
     );
     lines.push(
-      `Stats: ${stats.count} requests · avg(${config.statsWindowSec}s) ${roundOrDash(stats.windowAvg)} · mean ${roundOrDash(stats.mean)} · p95 ${roundOrDash(stats.p95)}`,
+      `Stats: ${stats.count} requests · avg(${config.statsWindowSec}s) ${roundOr(stats.windowAvg, lastTps)} · mean ${roundOr(stats.mean, lastTps)} · p95 ${roundOr(stats.p95, lastTps)}`,
     );
-    lines.push(`Sparkline: ${stats.sparkline || "—"}`);
-    if (usage) {
-      lines.push(
-        `Context: ${fmtTokenCount(usage.tokens ?? 0)}/${fmtTokenCount(usage.contextWindow ?? 0)} (${usage.percent == null ? "?" : Math.round(usage.percent)}%)`,
-      );
-    }
+    lines.push(`Sparkline: ${stats.sparkline || "▄"}`);
     lines.push(
-      `Session: ↑${fmtTokenCount(totals.input)} ↓${fmtTokenCount(totals.output)} · cache ${cacheHitRate(totals) === null ? "—" : `${Math.round(cacheHitRate(totals) ?? 0)}%`} · cost ${fmtCost(totals.cost, totals.billed) || "$0.000"}`,
+      `Context: ${fmtTokenCount(usage?.tokens ?? 0)}/${fmtTokenCount(usage?.contextWindow ?? 0)} (${Math.round(usage?.percent ?? 0)}%)`,
+    );
+    lines.push(
+      `Session: ↑${fmtTokenCount(totals.input)} ↓${fmtTokenCount(totals.output)} · cache ${Math.round(cacheHitRate(totals) ?? 0)}% · cost ${fmtCost(totals.cost, totals.billed) || "$0.000"}`,
     );
     if (lastRequest) {
       lines.push(
@@ -1095,7 +1098,7 @@ export default function piFooter(pi: ExtensionAPI): void {
       lines.push("Recent requests:");
       for (const request of history.slice(-10)) {
         lines.push(
-          `  #${request.index} ${request.provider}/${request.model} · ${request.tps ?? "—"} t/s · ttft ${fmtDuration(request.ttftMs)} · ${fmtTokenCount(request.output)} out · ${fmtDuration(request.durationMs)} · ${fmtCost(request.cost, request.billed) || "$0.000"}${request.stallCount > 0 ? ` · ${request.stallCount} stall(s)` : ""}`,
+          `  #${request.index} ${request.provider}/${request.model} · ${request.tps ?? 0} t/s · ttft ${fmtDuration(request.ttftMs ?? request.durationMs)} · ${fmtTokenCount(request.output)} out · ${fmtDuration(request.durationMs)} · ${fmtCost(request.cost, request.billed) || "$0.000"}${request.stallCount > 0 ? ` · ${request.stallCount} stall(s)` : ""}`,
         );
       }
     }
@@ -1107,10 +1110,10 @@ export default function piFooter(pi: ExtensionAPI): void {
     const usage = ctx.getContextUsage();
     const rate = cacheHitRate(totals);
     const lines = [
-      `Model: ${ctx.model ? `${ctx.model.provider}/${modelLabel(ctx.model)}` : "—"} · thinking ${pi.getThinkingLevel?.() ?? "off"}`,
-      `Price: ${fmtPrice(ctx.model?.cost as { input?: number; output?: number } | undefined) || "—"} (USD per 1M input/output tokens)`,
-      `Context: ${usage ? `${fmtTokenCount(usage.tokens ?? 0)}/${fmtTokenCount(usage.contextWindow)} (${usage.percent == null ? "?" : `${Math.round(usage.percent)}%`})` : "—"}`,
-      `Tokens: ↑${fmtTokenCount(totals.input)} ↓${fmtTokenCount(totals.output)} · cache read ${fmtTokenCount(totals.cacheRead)} · cache write ${fmtTokenCount(totals.cacheWrite)} · hit ${rate === null ? "—" : `${Math.round(rate)}%`}`,
+      `Model: ${ctx.model ? `${ctx.model.provider}/${modelLabel(ctx.model)}` : "unknown"} · thinking ${pi.getThinkingLevel?.() ?? "off"}`,
+      `Price: ${fmtPrice(ctx.model?.cost as { input?: number; output?: number } | undefined) || "unknown"} (USD per 1M input/output tokens)`,
+      `Context: ${fmtTokenCount(usage?.tokens ?? 0)}/${fmtTokenCount(usage?.contextWindow ?? 0)} (${Math.round(usage?.percent ?? 0)}%)`,
+      `Tokens: ↑${fmtTokenCount(totals.input)} ↓${fmtTokenCount(totals.output)} · cache read ${fmtTokenCount(totals.cacheRead)} · cache write ${fmtTokenCount(totals.cacheWrite)} · hit ${Math.round(rate ?? 0)}%`,
       `Cost: ${fmtCost(totals.cost, totals.billed) || "$0.000"}${totals.billed ? " (provider billed/zero)" : " (~ includes catalog estimates)"}`,
       `Requests tracked: ${history.length}`,
     ];
@@ -1126,7 +1129,7 @@ export default function piFooter(pi: ExtensionAPI): void {
     }
     lines.push("");
     lines.push(
-      `TPS stats: ${history.length} tracked · current ${liveTps ?? lastRequest?.tps ?? "—"} t/s · sparkline ${computeTelemetryStats(history, Date.now(), config.statsWindowSec * 1000, config.sparklinePoints).sparkline || "—"}`,
+      `TPS stats: ${history.length} tracked · current ${liveTps ?? lastRequest?.tps ?? 0} t/s · sparkline ${computeTelemetryStats(history, Date.now(), config.statsWindowSec * 1000, config.sparklinePoints).sparkline || "▄"}`,
     );
     return lines;
   };
@@ -1332,7 +1335,7 @@ export default function piFooter(pi: ExtensionAPI): void {
           ? modelLabel({ id: last.model, provider: last.provider })
           : "";
         ctx.ui.notify(
-          `↑${fmtTokenCount(input)} ↓${fmtTokenCount(output)} · ${tps ?? "—"} t/s · ttft ${fmtDuration(ttft)} · ${fmtDuration(elapsed)} · ${fmtCost(cost, billed) || "$0.000"}${stalls > 0 ? ` · ${stalls} stall(s)` : ""} · ${last?.provider ?? ""} ${lastModel} · thinking ${last?.thinking || "off"}`,
+          `↑${fmtTokenCount(input)} ↓${fmtTokenCount(output)} · ${tps ?? 0} t/s · ttft ${fmtDuration(ttft ?? 0)} · ${fmtDuration(elapsed)} · ${fmtCost(cost, billed) || "$0.000"}${stalls > 0 ? ` · ${stalls} stall(s)` : ""} · ${last?.provider ?? ""} ${lastModel} · thinking ${last?.thinking || "off"}`,
           "info",
         );
       }
