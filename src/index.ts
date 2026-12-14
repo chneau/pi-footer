@@ -13,7 +13,12 @@
  */
 
 import { execFile } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
@@ -33,11 +38,13 @@ import {
 } from "@earendil-works/pi-tui";
 import {
   cacheHitRate,
+  cacheSavings,
   computeSessionTotals,
   computeTelemetryStats,
   computeTps,
   contextBar,
   emptyTotals,
+  exponentialAverage,
   fmtCost,
   fmtDuration,
   fmtPrice,
@@ -49,6 +56,7 @@ import {
   speedTier,
   thinkingAbbr,
   type GitStatus,
+  type ModelPrice,
   type RequestGap,
   type RequestMetrics,
   type RequestTimelineBucket,
@@ -74,17 +82,43 @@ export interface FooterSegments {
   contextBar: boolean;
   tokens: boolean;
   cache: boolean;
+  cacheSavings: boolean;
   cost: boolean;
   price: boolean;
+  score: boolean;
   tps: boolean;
   ttft: boolean;
   tpsStats: boolean;
   sparkline: boolean;
   elapsed: boolean;
   lastRequest: boolean;
+  quota: boolean;
   statuses: boolean;
   clock: boolean;
 }
+
+export type ColorRole =
+  | "input"
+  | "output"
+  | "cacheGood"
+  | "cacheWarn"
+  | "cacheBad"
+  | "costBilled"
+  | "costEstimate"
+  | "costOverBudget"
+  | "fast"
+  | "medium"
+  | "slow"
+  | "latencyGood"
+  | "latencyWarn"
+  | "latencyBad"
+  | "durationGood"
+  | "durationWarn"
+  | "durationBad"
+  | "stall"
+  | "stallNone";
+
+export type ColorOverrides = Partial<Record<ColorRole, string>>;
 
 export interface FooterConfig {
   segments: FooterSegments;
@@ -94,6 +128,8 @@ export interface FooterConfig {
   tpsUpdateMs: number;
   tpsMinElapsedSec: number;
   finalMinElapsedSec: number;
+  tpsSmoothing: boolean;
+  tpsEmaAlpha: number;
   tpsThresholds: TpsThresholds;
   contextThresholds: { warning: number; error: number };
   statsWindowSec: number;
@@ -101,6 +137,12 @@ export interface FooterConfig {
   stallThresholdMs: number;
   maxHistory: number;
   notifyOnTurn: boolean;
+  persistHistory: boolean;
+  historyPath: string;
+  budgetLimitUsd: number;
+  contextAlerts: boolean;
+  quotaPollMs: number;
+  colors: ColorOverrides;
 }
 
 const DEFAULT_SEGMENTS: FooterSegments = {
@@ -113,14 +155,17 @@ const DEFAULT_SEGMENTS: FooterSegments = {
   contextBar: true,
   tokens: true,
   cache: true,
+  cacheSavings: true,
   cost: true,
   price: true,
+  score: true,
   tps: true,
   ttft: true,
   tpsStats: true,
   sparkline: true,
   elapsed: true,
   lastRequest: true,
+  quota: true,
   statuses: true,
   clock: true,
 };
@@ -133,6 +178,8 @@ const DEFAULT_CONFIG: FooterConfig = {
   tpsUpdateMs: 200,
   tpsMinElapsedSec: 1,
   finalMinElapsedSec: 0.1,
+  tpsSmoothing: true,
+  tpsEmaAlpha: 0.35,
   tpsThresholds: { fast: 50, slow: 20 },
   contextThresholds: { warning: 60, error: 85 },
   statsWindowSec: 60,
@@ -140,6 +187,12 @@ const DEFAULT_CONFIG: FooterConfig = {
   stallThresholdMs: 500,
   maxHistory: 500,
   notifyOnTurn: true,
+  persistHistory: true,
+  historyPath: "",
+  budgetLimitUsd: 0,
+  contextAlerts: true,
+  quotaPollMs: 60_000,
+  colors: {},
 };
 
 function boolValue(value: unknown, fallback: boolean): boolean {
@@ -203,6 +256,38 @@ export function parseConfig(raw: unknown): FooterConfig {
     ),
   );
 
+  const colorRoles: ColorRole[] = [
+    "input",
+    "output",
+    "cacheGood",
+    "cacheWarn",
+    "cacheBad",
+    "costBilled",
+    "costEstimate",
+    "costOverBudget",
+    "fast",
+    "medium",
+    "slow",
+    "latencyGood",
+    "latencyWarn",
+    "latencyBad",
+    "durationGood",
+    "durationWarn",
+    "durationBad",
+    "stall",
+    "stallNone",
+  ];
+  const rawColors =
+    object.colors && typeof object.colors === "object"
+      ? (object.colors as Record<string, unknown>)
+      : {};
+  const colors: ColorOverrides = {};
+  for (const role of colorRoles) {
+    if (typeof rawColors[role] === "string" && rawColors[role]) {
+      colors[role] = rawColors[role] as string;
+    }
+  }
+
   return {
     segments,
     wrap: boolValue(object.wrap, DEFAULT_CONFIG.wrap),
@@ -231,6 +316,13 @@ export function parseConfig(raw: unknown): FooterConfig {
       0.01,
       10,
     ),
+    tpsSmoothing: boolValue(object.tpsSmoothing, DEFAULT_CONFIG.tpsSmoothing),
+    tpsEmaAlpha: numValue(
+      object.tpsEmaAlpha,
+      DEFAULT_CONFIG.tpsEmaAlpha,
+      0.01,
+      1,
+    ),
     tpsThresholds: { fast, slow },
     contextThresholds: { warning, error },
     statsWindowSec: numValue(
@@ -252,6 +344,31 @@ export function parseConfig(raw: unknown): FooterConfig {
       numValue(object.maxHistory, DEFAULT_CONFIG.maxHistory, 1, 5000),
     ),
     notifyOnTurn: boolValue(object.notifyOnTurn, DEFAULT_CONFIG.notifyOnTurn),
+    persistHistory: boolValue(
+      object.persistHistory,
+      DEFAULT_CONFIG.persistHistory,
+    ),
+    historyPath:
+      typeof object.historyPath === "string"
+        ? object.historyPath
+        : DEFAULT_CONFIG.historyPath,
+    budgetLimitUsd: numValue(
+      object.budgetLimitUsd,
+      DEFAULT_CONFIG.budgetLimitUsd,
+      0,
+      1_000_000,
+    ),
+    contextAlerts: boolValue(
+      object.contextAlerts,
+      DEFAULT_CONFIG.contextAlerts,
+    ),
+    quotaPollMs: numValue(
+      object.quotaPollMs,
+      DEFAULT_CONFIG.quotaPollMs,
+      5_000,
+      3_600_000,
+    ),
+    colors,
   };
 }
 
@@ -282,6 +399,94 @@ export function saveConfig(
   }
 }
 
+export function resolveFooterPath(value: string, fallback: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return fallback;
+  if (trimmed === "~") return homedir();
+  if (trimmed.startsWith("~/")) return join(homedir(), trimmed.slice(2));
+  return trimmed;
+}
+
+export function historyFilePath(config: FooterConfig): string {
+  return resolveFooterPath(
+    config.historyPath,
+    join(homedir(), ".pi", "agent", "pi-footer-history.jsonl"),
+  );
+}
+
+function loadHistoryFile(path: string, max: number): RequestMetrics[] {
+  try {
+    const lines = readFileSync(path, "utf8")
+      .split("\n")
+      .filter((line) => line.trim().length > 0);
+    const rows: RequestMetrics[] = [];
+    for (const line of lines) {
+      try {
+        const row = JSON.parse(line) as Partial<RequestMetrics>;
+        if (
+          typeof row.index !== "number" ||
+          typeof row.endedAt !== "number" ||
+          typeof row.output !== "number"
+        ) {
+          continue;
+        }
+        rows.push({
+          index: row.index,
+          sessionId: row.sessionId,
+          startedAt: row.startedAt ?? row.endedAt,
+          endedAt: row.endedAt,
+          durationMs: row.durationMs ?? 0,
+          generationMs: row.generationMs ?? row.durationMs ?? 0,
+          ttftMs: row.ttftMs ?? null,
+          input: row.input ?? 0,
+          output: row.output,
+          cacheRead: row.cacheRead ?? 0,
+          cacheWrite: row.cacheWrite ?? 0,
+          cost: row.cost ?? 0,
+          billed: row.billed ?? true,
+          model: row.model ?? "?",
+          provider: row.provider ?? "",
+          thinking: row.thinking ?? "",
+          tps: row.tps ?? null,
+          chars: row.chars ?? 0,
+          deltas: row.deltas ?? 0,
+          gaps: Array.isArray(row.gaps) ? row.gaps : [],
+          maxGapMs: row.maxGapMs ?? 0,
+          stallCount: row.stallCount ?? 0,
+          timeline: Array.isArray(row.timeline) ? row.timeline : [],
+        });
+      } catch {
+        // Skip malformed lines.
+      }
+    }
+    return rows.slice(-Math.max(1, max));
+  } catch {
+    return [];
+  }
+}
+
+function appendHistoryFile(path: string, metrics: RequestMetrics): void {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    appendFileSync(path, `${JSON.stringify(metrics)}\n`, "utf8");
+  } catch {
+    // History persistence is best-effort.
+  }
+}
+
+function rewriteHistoryFile(
+  path: string,
+  history: readonly RequestMetrics[],
+): void {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    const payload = history.map((row) => JSON.stringify(row)).join("\n");
+    writeFileSync(path, payload ? `${payload}\n` : "", "utf8");
+  } catch {
+    // History persistence is best-effort.
+  }
+}
+
 // ─── Git ─────────────────────────────────────────────────────────────
 
 function readGitStatus(cwd: string): Promise<GitStatus | null> {
@@ -299,6 +504,251 @@ function readGitStatus(cwd: string): Promise<GitStatus | null> {
       },
     );
   });
+}
+
+// ─── Model catalog (cached models.dev / models-store data) ───────────
+
+interface CatalogEntry {
+  cost?: ModelPrice;
+  benchmark?: number;
+}
+
+const catalogCache = new Map<string, CatalogEntry>();
+let catalogLoaded = false;
+
+function normalizeModelPrice(raw: unknown): ModelPrice | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  const price: ModelPrice = {};
+  const pairs: Array<[keyof ModelPrice, string[]]> = [
+    ["input", ["input"]],
+    ["output", ["output"]],
+    ["cacheRead", ["cacheRead", "cache_read"]],
+    ["cacheWrite", ["cacheWrite", "cache_write"]],
+  ];
+  for (const [key, names] of pairs) {
+    for (const name of names) {
+      const value = obj[name];
+      if (typeof value === "number" && Number.isFinite(value)) {
+        price[key] = value;
+        break;
+      }
+    }
+  }
+  return Object.keys(price).length > 0 ? price : undefined;
+}
+
+function normalizeBenchmark(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  for (const key of ["overallScore", "overall", "score", "best"]) {
+    const value = obj[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  }
+  return undefined;
+}
+
+function walkCatalog(
+  node: unknown,
+  providerHint: string | undefined,
+  entries: Map<string, CatalogEntry>,
+): void {
+  if (Array.isArray(node)) {
+    for (const item of node) walkCatalog(item, providerHint, entries);
+    return;
+  }
+  if (!node || typeof node !== "object") return;
+  const obj = node as Record<string, unknown>;
+  const id = typeof obj.id === "string" ? obj.id : undefined;
+  const provider =
+    typeof obj.provider === "string" ? obj.provider : providerHint;
+  const cost = normalizeModelPrice(obj.cost);
+  const benchmark = normalizeBenchmark(obj.benchmark);
+  if (id && (cost || benchmark !== undefined)) {
+    const entry: CatalogEntry = { cost, benchmark };
+    if (provider) entries.set(`${provider}/${id}`, entry);
+    if (!entries.has(id)) entries.set(id, entry);
+  }
+  for (const [key, value] of Object.entries(obj)) {
+    if (key === "cost" || key === "benchmark") continue;
+    if (!value || typeof value !== "object") continue;
+    const nextHint =
+      key === "models" || Array.isArray(value) ? provider : (provider ?? key);
+    walkCatalog(value, nextHint, entries);
+  }
+}
+
+function loadModelCatalog(): void {
+  if (catalogLoaded) return;
+  catalogLoaded = true;
+  const paths = [
+    join(homedir(), ".cache", "pi", "models-dev.json"),
+    join(homedir(), ".cache", "pi", "models.dev.json"),
+    join(homedir(), ".pi", "agent", "models-dev.json"),
+    join(homedir(), ".pi", "agent", "models-store.json"),
+  ];
+  for (const path of paths) {
+    try {
+      const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+      walkCatalog(parsed, undefined, catalogCache);
+    } catch {
+      // Optional cache; ignore missing or malformed files.
+    }
+  }
+}
+
+function catalogLookup(
+  provider: string | undefined,
+  id: string | undefined,
+): CatalogEntry | undefined {
+  if (!id) return undefined;
+  loadModelCatalog();
+  if (provider) {
+    const byProvider = catalogCache.get(`${provider}/${id}`);
+    if (byProvider) return byProvider;
+  }
+  return catalogCache.get(id);
+}
+
+function resolveModelPrice(
+  model: ExtensionContext["model"] | undefined,
+): ModelPrice | undefined {
+  const direct = normalizeModelPrice(model?.cost);
+  if (direct) return direct;
+  return catalogLookup(model?.provider, model?.id)?.cost;
+}
+
+function resolveBenchmark(
+  model: ExtensionContext["model"] | undefined,
+): number | undefined {
+  return catalogLookup(model?.provider, model?.id)?.benchmark;
+}
+
+// ─── Quota polling ───────────────────────────────────────────────────
+
+interface QuotaStatus {
+  provider: string;
+  ok: boolean;
+  percent: number | null;
+  used?: number;
+  limit?: number;
+  remaining?: number;
+  balance?: number;
+  currency?: string;
+  error?: string;
+}
+
+const PROVIDER_ENV_KEYS: Record<string, string> = {
+  openrouter: "OPENROUTER_API_KEY",
+  deepseek: "DEEPSEEK_API_KEY",
+};
+
+function readAuthKeys(): Record<string, string> {
+  const keys: Record<string, string> = {};
+  for (const [provider, envKey] of Object.entries(PROVIDER_ENV_KEYS)) {
+    const value = process.env[envKey];
+    if (value) keys[provider] = value;
+  }
+  try {
+    const auth = JSON.parse(
+      readFileSync(join(homedir(), ".pi", "agent", "auth.json"), "utf8"),
+    ) as Record<string, unknown>;
+    for (const [provider, entry] of Object.entries(auth)) {
+      if (provider in PROVIDER_ENV_KEYS && !keys[provider]) {
+        if (typeof entry === "string" && entry) keys[provider] = entry;
+        else if (entry && typeof entry === "object") {
+          const key = (entry as { key?: unknown }).key;
+          if (typeof key === "string" && key) keys[provider] = key;
+        }
+      }
+    }
+  } catch {
+    // No auth file or malformed; env keys still work.
+  }
+  return keys;
+}
+
+async function fetchJson(url: string, key: string): Promise<unknown> {
+  const response = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${key}`,
+      Accept: "application/json",
+    },
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+
+async function fetchOpenRouterQuota(key: string): Promise<QuotaStatus> {
+  try {
+    const json = (await fetchJson("https://openrouter.ai/api/v1/key", key)) as {
+      data?: Record<string, unknown>;
+    };
+    const data = json.data ?? (json as Record<string, unknown>);
+    const limit =
+      typeof data.limit === "number" && data.limit > 0 ? data.limit : undefined;
+    const used = typeof data.usage === "number" ? data.usage : 0;
+    const remaining =
+      typeof data.limit_remaining === "number"
+        ? data.limit_remaining
+        : limit !== undefined
+          ? Math.max(0, limit - used)
+          : undefined;
+    const percent =
+      limit !== undefined
+        ? Math.min(100, Math.max(0, (used / limit) * 100))
+        : null;
+    return {
+      provider: "openrouter",
+      ok: true,
+      percent,
+      used,
+      limit,
+      remaining,
+    };
+  } catch (error) {
+    return {
+      provider: "openrouter",
+      ok: false,
+      percent: null,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+async function fetchDeepSeekQuota(key: string): Promise<QuotaStatus> {
+  try {
+    const json = (await fetchJson(
+      "https://api.deepseek.com/user/balance",
+      key,
+    )) as { balance_infos?: Array<Record<string, unknown>> };
+    const info = json.balance_infos?.[0];
+    const balance = info ? Number(info.total_balance) : Number.NaN;
+    if (!Number.isFinite(balance)) {
+      return {
+        provider: "deepseek",
+        ok: false,
+        percent: null,
+        error: "no balance",
+      };
+    }
+    return {
+      provider: "deepseek",
+      ok: true,
+      percent: null,
+      balance,
+      currency: typeof info?.currency === "string" ? info.currency : "USD",
+    };
+  } catch (error) {
+    return {
+      provider: "deepseek",
+      ok: false,
+      percent: null,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 // ─── Telemetry tracking ──────────────────────────────────────────────
@@ -524,19 +974,33 @@ function renderModel(
   return head;
 }
 
-function renderTokens(totals: SessionTotals, theme: Theme): string {
+function renderTokens(
+  totals: SessionTotals,
+  theme: Theme,
+  config: FooterConfig,
+): string {
   return (
-    theme.fg("accent", `↑${fmtTokenCount(totals.input)}`) +
+    theme.fg(
+      roleColor(config, "input", "accent"),
+      `↑${fmtTokenCount(totals.input)}`,
+    ) +
     theme.fg("muted", " ") +
-    theme.fg("success", `↓${fmtTokenCount(totals.output)}`)
+    theme.fg(
+      roleColor(config, "output", "success"),
+      `↓${fmtTokenCount(totals.output)}`,
+    )
   );
 }
 
-function renderCache(totals: SessionTotals, theme: Theme): string {
+function renderCache(
+  totals: SessionTotals,
+  theme: Theme,
+  config: FooterConfig,
+): string {
   const rate = cacheHitRate(totals);
   const pieces = [
     theme.fg("muted", "cache ") +
-      theme.fg(cacheColor(rate), `${Math.round(rate ?? 0)}%`),
+      theme.fg(cacheColor(rate, config), `${Math.round(rate ?? 0)}%`),
   ];
   if (totals.cacheRead > 0 || totals.cacheWrite > 0) {
     pieces.push(
@@ -548,9 +1012,28 @@ function renderCache(totals: SessionTotals, theme: Theme): string {
   return pieces.join(theme.fg("muted", " "));
 }
 
-function renderCost(totals: SessionTotals, theme: Theme): string {
+function renderCacheSavings(
+  totals: SessionTotals,
+  model: ExtensionContext["model"] | undefined,
+  theme: Theme,
+): string {
+  const saved = cacheSavings(totals, resolveModelPrice(model));
+  return (
+    theme.fg("muted", "saved ") +
+    theme.fg(
+      saved > 0 ? "success" : "dim",
+      `$${saved.toFixed(saved >= 10 ? 2 : 3)}`,
+    )
+  );
+}
+
+function renderCost(
+  totals: SessionTotals,
+  theme: Theme,
+  config: FooterConfig,
+): string {
   return theme.fg(
-    costColor(totals.cost, totals.billed),
+    costColor(totals.cost, totals.billed, config),
     fmtCost(totals.cost, totals.billed) || "$0.000",
   );
 }
@@ -559,9 +1042,7 @@ function renderPrice(
   model: ExtensionContext["model"] | undefined,
   theme: Theme,
 ): string {
-  const price = fmtPrice(
-    model?.cost as { input?: number; output?: number } | undefined,
-  );
+  const price = fmtPrice(resolveModelPrice(model));
   if (!price) {
     return theme.fg("muted", "price ") + theme.fg("dim", "unknown");
   }
@@ -572,6 +1053,67 @@ function renderPrice(
     theme.fg("muted", "/") +
     theme.fg("warning", outputPrice)
   );
+}
+
+function renderScore(
+  model: ExtensionContext["model"] | undefined,
+  theme: Theme,
+): string {
+  const score = resolveBenchmark(model);
+  if (score === undefined) {
+    return theme.fg("muted", "score ") + theme.fg("dim", "n/a");
+  }
+  const color = score >= 80 ? "success" : score >= 60 ? "warning" : "error";
+  return theme.fg("muted", "score ") + theme.fg(color, `${Math.round(score)}`);
+}
+
+function renderQuota(quotas: readonly QuotaStatus[], theme: Theme): string {
+  if (quotas.length === 0) {
+    return theme.fg("muted", "quota ") + theme.fg("dim", "none");
+  }
+  const sep = theme.fg("muted", " · ");
+  const parts = quotas.map((quota) => {
+    if (!quota.ok) {
+      return (
+        theme.fg("muted", `${quota.provider} `) +
+        theme.fg("error", "unavailable")
+      );
+    }
+    if (quota.percent !== null) {
+      const pct = Math.round(quota.percent);
+      const color: StatColor =
+        pct >= 85 ? "error" : pct >= 60 ? "warning" : "success";
+      const remaining =
+        quota.remaining !== undefined
+          ? theme.fg("muted", ` ($${quota.remaining.toFixed(2)} left)`)
+          : "";
+      return (
+        theme.fg("muted", `${quota.provider} `) +
+        theme.fg(color, `${pct}%`) +
+        theme.fg(color, ` ${contextBar(quota.percent, 4)}`) +
+        remaining
+      );
+    }
+    if (quota.balance !== undefined) {
+      const symbol = quota.currency === "USD" || !quota.currency ? "$" : "";
+      const color: StatColor = quota.balance > 0 ? "success" : "error";
+      return (
+        theme.fg("muted", `${quota.provider} `) +
+        theme.fg(
+          color,
+          `${symbol}${quota.balance.toFixed(2)}${symbol ? "" : ` ${quota.currency ?? ""}`}`,
+        )
+      );
+    }
+    if (quota.used !== undefined) {
+      return (
+        theme.fg("muted", `${quota.provider} `) +
+        theme.fg("accent", `$${quota.used.toFixed(2)} used`)
+      );
+    }
+    return theme.fg("muted", quota.provider);
+  });
+  return theme.fg("muted", "quota ") + parts.join(sep);
 }
 
 function renderClock(now: Date, theme: Theme): string {
@@ -620,6 +1162,14 @@ function roundOr(value: number | null | undefined, fallback = 0): string {
 
 type StatColor = "success" | "warning" | "error" | "dim" | "accent" | "muted";
 
+function roleColor(
+  config: FooterConfig,
+  role: ColorRole,
+  fallback: StatColor,
+): StatColor {
+  return (config.colors[role] as StatColor | undefined) ?? fallback;
+}
+
 function tpsColor(
   tps: number | null | undefined,
   config: FooterConfig,
@@ -627,40 +1177,59 @@ function tpsColor(
   if (!tps || tps <= 0) return "dim";
   const tier = speedTier(tps, config.tpsThresholds);
   return tier === "fast"
-    ? "success"
+    ? roleColor(config, "fast", "success")
     : tier === "medium"
-      ? "warning"
+      ? roleColor(config, "medium", "warning")
       : tier === "slow"
-        ? "error"
+        ? roleColor(config, "slow", "error")
         : "dim";
 }
 
-function latencyColor(ms: number | null | undefined): StatColor {
+function latencyColor(
+  ms: number | null | undefined,
+  config: FooterConfig,
+): StatColor {
   if (ms === null || ms === undefined || !Number.isFinite(ms)) return "dim";
-  if (ms <= 1000) return "success";
-  if (ms <= 3000) return "warning";
-  return "error";
+  if (ms <= 1000) return roleColor(config, "latencyGood", "success");
+  if (ms <= 3000) return roleColor(config, "latencyWarn", "warning");
+  return roleColor(config, "latencyBad", "error");
 }
 
-function durationColor(ms: number | null | undefined): StatColor {
+function durationColor(
+  ms: number | null | undefined,
+  config: FooterConfig,
+): StatColor {
   if (ms === null || ms === undefined || !Number.isFinite(ms)) return "dim";
-  if (ms <= 3000) return "success";
-  if (ms <= 15_000) return "warning";
-  return "error";
+  if (ms <= 3000) return roleColor(config, "durationGood", "success");
+  if (ms <= 15_000) return roleColor(config, "durationWarn", "warning");
+  return roleColor(config, "durationBad", "error");
 }
 
-function cacheColor(rate: number | null | undefined): StatColor {
+function cacheColor(
+  rate: number | null | undefined,
+  config: FooterConfig,
+): StatColor {
   if (rate === null || rate === undefined || !Number.isFinite(rate))
     return "dim";
-  if (rate >= 70) return "success";
-  if (rate >= 30) return "warning";
-  if (rate > 0) return "error";
+  if (rate >= 70) return roleColor(config, "cacheGood", "success");
+  if (rate >= 30) return roleColor(config, "cacheWarn", "warning");
+  if (rate > 0) return roleColor(config, "cacheBad", "error");
   return "dim";
 }
 
-function costColor(cost: number, billed: boolean): StatColor {
+function costColor(
+  cost: number,
+  billed: boolean,
+  config?: FooterConfig,
+): StatColor {
   if (!Number.isFinite(cost) || cost <= 0) return "dim";
-  return billed ? "accent" : "warning";
+  if (config && config.budgetLimitUsd > 0 && cost >= config.budgetLimitUsd) {
+    return roleColor(config, "costOverBudget", "error");
+  }
+  if (!config) return billed ? "accent" : "warning";
+  return billed
+    ? roleColor(config, "costBilled", "accent")
+    : roleColor(config, "costEstimate", "warning");
 }
 
 function renderTps(
@@ -677,6 +1246,7 @@ function renderTps(
 function renderLastRequest(
   request: RequestMetrics | null,
   theme: Theme,
+  config: FooterConfig,
 ): string {
   const sep = theme.fg("muted", " · ");
   if (!request) {
@@ -696,11 +1266,19 @@ function renderLastRequest(
       : "no stalls";
   return (
     theme.fg("muted", "last ") +
-    theme.fg("accent", `${fmtTokenCount(request.output)} out`) +
+    theme.fg(
+      roleColor(config, "output", "accent"),
+      `${fmtTokenCount(request.output)} out`,
+    ) +
     sep +
-    theme.fg(costColor(request.cost, request.billed), costText) +
+    theme.fg(costColor(request.cost, request.billed, config), costText) +
     sep +
-    theme.fg(request.stallCount > 0 ? "error" : "success", stallText)
+    theme.fg(
+      request.stallCount > 0
+        ? roleColor(config, "stall", "error")
+        : roleColor(config, "stallNone", "success"),
+      stallText,
+    )
   );
 }
 
@@ -802,11 +1380,39 @@ export default function piFooter(pi: ExtensionAPI): void {
   let liveTps: number | null = null;
   let liveTtftMs: number | null = null;
   let liveElapsedMs: number | null = null;
+  let smoothedLiveTps: number | null = null;
+  let quotas: QuotaStatus[] = [];
+  let quotaTimer: ReturnType<typeof setInterval> | null = null;
+  let quotaPending = false;
+  let alertedContext: "none" | "warning" | "error" = "none";
+  let alertedBudget = false;
 
   const clearGitTimer = () => {
     if (gitTimer) {
       clearInterval(gitTimer);
       gitTimer = null;
+    }
+  };
+
+  const clearQuotaTimer = () => {
+    if (quotaTimer) {
+      clearInterval(quotaTimer);
+      quotaTimer = null;
+    }
+  };
+
+  const refreshQuotas = async () => {
+    if (quotaPending) return;
+    quotaPending = true;
+    try {
+      const keys = readAuthKeys();
+      const tasks: Promise<QuotaStatus>[] = [];
+      if (keys.openrouter) tasks.push(fetchOpenRouterQuota(keys.openrouter));
+      if (keys.deepseek) tasks.push(fetchDeepSeekQuota(keys.deepseek));
+      quotas = tasks.length > 0 ? await Promise.all(tasks) : [];
+    } finally {
+      quotaPending = false;
+      requestRender?.();
     }
   };
 
@@ -846,7 +1452,15 @@ export default function piFooter(pi: ExtensionAPI): void {
       }
     }
 
-    liveTps = anyTps ? sumTps : null;
+    if (anyTps) {
+      smoothedLiveTps = config.tpsSmoothing
+        ? exponentialAverage(smoothedLiveTps, sumTps, config.tpsEmaAlpha)
+        : sumTps;
+      liveTps = Math.round(smoothedLiveTps);
+    } else {
+      smoothedLiveTps = null;
+      liveTps = null;
+    }
     liveTtftMs = ttft;
     liveElapsedMs = earliestStart === Infinity ? null : now - earliestStart;
     requestRender?.();
@@ -1031,16 +1645,25 @@ export default function piFooter(pi: ExtensionAPI): void {
 
             const rightParts: string[] = [];
             if (config.segments.tokens) {
-              rightParts.push(renderTokens(totals, theme));
+              rightParts.push(renderTokens(totals, theme, config));
             }
             if (config.segments.cache) {
-              rightParts.push(renderCache(totals, theme));
+              rightParts.push(renderCache(totals, theme, config));
+            }
+            if (config.segments.cacheSavings) {
+              rightParts.push(renderCacheSavings(totals, ctx.model, theme));
             }
             if (config.segments.cost) {
-              rightParts.push(renderCost(totals, theme));
+              rightParts.push(renderCost(totals, theme, config));
             }
             if (config.segments.price) {
               rightParts.push(renderPrice(ctx.model, theme));
+            }
+            if (config.segments.score) {
+              rightParts.push(renderScore(ctx.model, theme));
+            }
+            if (config.segments.quota) {
+              rightParts.push(renderQuota(quotas, theme));
             }
             if (config.segments.tps) {
               rightParts.push(renderTps(currentTps, theme, config));
@@ -1048,7 +1671,10 @@ export default function piFooter(pi: ExtensionAPI): void {
             if (config.segments.ttft) {
               rightParts.push(
                 theme.fg("muted", "ttft ") +
-                  theme.fg(latencyColor(currentTtft), fmtDuration(currentTtft)),
+                  theme.fg(
+                    latencyColor(currentTtft, config),
+                    fmtDuration(currentTtft),
+                  ),
               );
             }
             if (statsParts) rightParts.push(statsParts);
@@ -1061,13 +1687,13 @@ export default function piFooter(pi: ExtensionAPI): void {
               rightParts.push(
                 theme.fg("muted", "elapsed ") +
                   theme.fg(
-                    active ? "accent" : durationColor(currentElapsed),
+                    active ? "accent" : durationColor(currentElapsed, config),
                     fmtDuration(currentElapsed),
                   ),
               );
             }
             if (config.segments.lastRequest) {
-              rightParts.push(renderLastRequest(lastRequest, theme));
+              rightParts.push(renderLastRequest(lastRequest, theme, config));
             }
             if (otherPart) rightParts.push(otherPart);
             if (config.segments.clock) {
@@ -1106,20 +1732,52 @@ export default function piFooter(pi: ExtensionAPI): void {
       return;
     }
     await ctx.ui.custom<void>(
-      (_tui, theme, _keybindings, done) => ({
-        render(width: number): string[] {
-          const rows = [
-            theme.fg("accent", title),
-            ...lines,
-            theme.fg("dim", "Press any key to close"),
-          ];
-          return rows.map((row) => truncateToWidth(row, width));
-        },
-        invalidate() {},
-        handleInput() {
-          done(undefined);
-        },
-      }),
+      (tui, theme, keybindings, done) => {
+        let offset = 0;
+        const maxVisible = 18;
+        const maxOffset = () => Math.max(0, lines.length - maxVisible);
+        return {
+          render(width: number): string[] {
+            offset = Math.max(0, Math.min(offset, maxOffset()));
+            const visible = lines.slice(offset, offset + maxVisible);
+            const footer =
+              lines.length > maxVisible
+                ? `Lines ${offset + 1}-${Math.min(lines.length, offset + maxVisible)} of ${lines.length} · ↑/↓ scroll · any other key closes`
+                : "Press any key to close";
+            const rows = [
+              theme.fg("accent", title),
+              ...visible,
+              theme.fg("dim", footer),
+            ];
+            return rows.map((row) => truncateToWidth(row, width));
+          },
+          invalidate() {},
+          handleInput(data: string) {
+            if (keybindings.matches(data, "tui.select.up")) {
+              offset = Math.max(0, offset - 1);
+              tui.requestRender();
+              return;
+            }
+            if (keybindings.matches(data, "tui.select.down")) {
+              offset = Math.min(maxOffset(), offset + 1);
+              tui.requestRender();
+              return;
+            }
+            if (data === "\x1b[5~" || data === "\x1b[6~") {
+              offset = Math.max(
+                0,
+                Math.min(
+                  maxOffset(),
+                  offset + (data === "\x1b[5~" ? -maxVisible : maxVisible),
+                ),
+              );
+              tui.requestRender();
+              return;
+            }
+            done(undefined);
+          },
+        };
+      },
       {
         overlay: true,
         overlayOptions: {
@@ -1161,13 +1819,38 @@ export default function piFooter(pi: ExtensionAPI): void {
     lines.push(
       `Context: ${fmtTokenCount(usage?.tokens ?? 0)}/${fmtTokenCount(usage?.contextWindow ?? 0)} (${Math.round(usage?.percent ?? 0)}%)`,
     );
+    const saved = cacheSavings(totals, resolveModelPrice(ctx.model));
     lines.push(
-      `Session: ↑${fmtTokenCount(totals.input)} ↓${fmtTokenCount(totals.output)} · cache ${Math.round(cacheHitRate(totals) ?? 0)}% · cost ${fmtCost(totals.cost, totals.billed) || "$0.000"}`,
+      `Session: ↑${fmtTokenCount(totals.input)} ↓${fmtTokenCount(totals.output)} · cache ${Math.round(cacheHitRate(totals) ?? 0)}% · saved $${saved.toFixed(saved >= 10 ? 2 : 3)} · cost ${fmtCost(totals.cost, totals.billed) || "$0.000"}`,
     );
     if (lastRequest) {
       lines.push(
         `Last request: #${lastRequest.index} · ${lastRequest.provider}/${lastRequest.model} · thinking ${lastRequest.thinking || "off"} · ${fmtTokenCount(lastRequest.output)} out · ${fmtDuration(lastRequest.generationMs)} generation · ${fmtCost(lastRequest.cost, lastRequest.billed) || "$0.000"} · ${lastRequest.stallCount} stall(s)`,
       );
+    }
+    const groups = new Map<string, RequestMetrics[]>();
+    for (const request of history) {
+      const key = `${request.provider}/${request.model}`;
+      const bucket = groups.get(key);
+      if (bucket) bucket.push(request);
+      else groups.set(key, [request]);
+    }
+    if (groups.size > 0) {
+      lines.push("");
+      lines.push("TPS by model:");
+      for (const [key, requests] of [...groups.entries()].sort(
+        (a, b) => b[1].length - a[1].length,
+      )) {
+        const groupStats = computeTelemetryStats(
+          requests,
+          Date.now(),
+          config.statsWindowSec * 1000,
+          config.sparklinePoints,
+        );
+        lines.push(
+          `  ${key} · ${requests.length} req · avg ${roundOr(groupStats.windowAvg, 0)} · mean ${roundOr(groupStats.mean, 0)} · p95 ${roundOr(groupStats.p95, 0)} · last ${requests[requests.length - 1]?.tps ?? 0} t/s`,
+        );
+      }
     }
     if (trace) {
       if (lastRequest) {
@@ -1178,8 +1861,8 @@ export default function piFooter(pi: ExtensionAPI): void {
       }
     } else if (history.length > 0) {
       lines.push("");
-      lines.push("Recent requests:");
-      for (const request of history.slice(-10)) {
+      lines.push(`Recent requests (${history.length} total):`);
+      for (const request of history.slice(-50)) {
         lines.push(
           `  #${request.index} ${request.provider}/${request.model} · ${request.tps ?? 0} t/s · ttft ${fmtDuration(request.ttftMs ?? request.durationMs)} · ${fmtTokenCount(request.output)} out · ${fmtDuration(request.durationMs)} · ${fmtCost(request.cost, request.billed) || "$0.000"}${request.stallCount > 0 ? ` · ${request.stallCount} stall(s)` : ""}`,
         );
@@ -1192,14 +1875,39 @@ export default function piFooter(pi: ExtensionAPI): void {
     const totals = getTotals(ctx);
     const usage = ctx.getContextUsage();
     const rate = cacheHitRate(totals);
+    const price = resolveModelPrice(ctx.model);
+    const saved = cacheSavings(totals, price);
+    const benchmark = resolveBenchmark(ctx.model);
     const lines = [
-      `Model: ${ctx.model ? `${ctx.model.provider}/${modelLabel(ctx.model)}` : "unknown"} · thinking ${pi.getThinkingLevel?.() ?? "off"}`,
-      `Price: ${fmtPrice(ctx.model?.cost as { input?: number; output?: number } | undefined) || "unknown"} (USD per 1M input/output tokens)`,
+      `Model: ${ctx.model ? `${ctx.model.provider}/${modelLabel(ctx.model)}` : "unknown"} · thinking ${pi.getThinkingLevel?.() ?? "off"} · score ${benchmark === undefined ? "n/a" : Math.round(benchmark)}`,
+      `Price: ${fmtPrice(price) || "unknown"} (USD per 1M input/output tokens)`,
       `Context: ${fmtTokenCount(usage?.tokens ?? 0)}/${fmtTokenCount(usage?.contextWindow ?? 0)} (${Math.round(usage?.percent ?? 0)}%)`,
       `Tokens: ↑${fmtTokenCount(totals.input)} ↓${fmtTokenCount(totals.output)} · cache read ${fmtTokenCount(totals.cacheRead)} · cache write ${fmtTokenCount(totals.cacheWrite)} · hit ${Math.round(rate ?? 0)}%`,
+      `Cache savings: $${saved.toFixed(saved >= 10 ? 2 : 3)}`,
       `Cost: ${fmtCost(totals.cost, totals.billed) || "$0.000"}${totals.billed ? " (provider billed/zero)" : " (~ includes catalog estimates)"}`,
       `Requests tracked: ${history.length}`,
     ];
+    if (quotas.length > 0) {
+      lines.push("");
+      lines.push("Quota:");
+      for (const quota of quotas) {
+        if (!quota.ok) {
+          lines.push(
+            `  ${quota.provider}: unavailable (${quota.error ?? "error"})`,
+          );
+        } else if (quota.percent !== null) {
+          lines.push(
+            `  ${quota.provider}: ${Math.round(quota.percent)}% used · $${(quota.used ?? 0).toFixed(2)} used · limit $${(quota.limit ?? 0).toFixed(2)} · $${(quota.remaining ?? 0).toFixed(2)} left`,
+          );
+        } else if (quota.balance !== undefined) {
+          lines.push(
+            `  ${quota.provider}: ${quota.currency === "USD" || !quota.currency ? "$" : ""}${quota.balance.toFixed(2)} ${quota.currency ?? ""}`,
+          );
+        } else if (quota.used !== undefined) {
+          lines.push(`  ${quota.provider}: $${quota.used.toFixed(2)} used`);
+        }
+      }
+    }
     const breakdown = computeModelBreakdown(ctx.sessionManager.getEntries());
     if (breakdown.length > 0) {
       lines.push("");
@@ -1225,12 +1933,21 @@ export default function piFooter(pi: ExtensionAPI): void {
     invalidateTotals();
     gitStatus = null;
     history.length = 0;
-    lastRequest = null;
-    turnRequestStart = 0;
-    nextRequestIndex = 1;
-    liveTps = null;
-    liveTtftMs = null;
-    liveElapsedMs = null;
+    if (config.persistHistory) {
+      history.push(
+        ...loadHistoryFile(historyFilePath(config), config.maxHistory),
+      );
+    }
+    lastRequest = history[history.length - 1] ?? null;
+    turnRequestStart = history.length;
+    nextRequestIndex = lastRequest ? lastRequest.index + 1 : 1;
+    liveTps = lastRequest?.tps ?? null;
+    liveTtftMs = lastRequest?.ttftMs ?? null;
+    liveElapsedMs = lastRequest?.durationMs ?? null;
+    smoothedLiveTps = null;
+    quotas = [];
+    alertedContext = "none";
+    alertedBudget = false;
     activeStreams.clear();
     stopTpsTicker();
     void refreshGit(currentCwd);
@@ -1240,6 +1957,14 @@ export default function piFooter(pi: ExtensionAPI): void {
       if (currentCwd) void refreshGit(currentCwd);
       requestRender?.();
     }, GIT_POLL_MS);
+
+    clearQuotaTimer();
+    if (config.segments.quota) {
+      void refreshQuotas();
+      quotaTimer = setInterval(() => {
+        void refreshQuotas();
+      }, config.quotaPollMs);
+    }
 
     if (enabled) installFooter(ctx);
   });
@@ -1261,6 +1986,7 @@ export default function piFooter(pi: ExtensionAPI): void {
       liveTps = null;
       liveTtftMs = null;
       liveElapsedMs = 0;
+      smoothedLiveTps = null;
     }
     activeStreams.set(key, newStream(key, event.message, ctx, now));
     startTpsTicker();
@@ -1348,6 +2074,7 @@ export default function piFooter(pi: ExtensionAPI): void {
     const billed = cost === 0 || Boolean(usage?.cost?.totalFromProvider);
     const metrics: RequestMetrics = {
       index: nextRequestIndex++,
+      sessionId: ctx.sessionManager.getSessionId(),
       startedAt,
       endedAt: now,
       durationMs,
@@ -1378,13 +2105,21 @@ export default function piFooter(pi: ExtensionAPI): void {
 
     activeStreams.delete(key);
     history.push(metrics);
+    let trimmed = false;
     if (history.length > config.maxHistory) {
       history.splice(0, history.length - config.maxHistory);
+      trimmed = true;
+    }
+    if (config.persistHistory) {
+      const path = historyFilePath(config);
+      if (trimmed) rewriteHistoryFile(path, history);
+      else appendHistoryFile(path, metrics);
     }
     lastRequest = metrics;
     liveTps = metrics.tps;
     liveTtftMs = metrics.ttftMs;
     liveElapsedMs = metrics.durationMs;
+    smoothedLiveTps = null;
     if (activeStreams.size === 0) stopTpsTicker();
     invalidateTotals();
     requestRender?.();
@@ -1427,15 +2162,29 @@ export default function piFooter(pi: ExtensionAPI): void {
         const sep = theme.fg("muted", " · ");
         const stallText = stalls > 0 ? `${stalls} stall(s)` : "no stalls";
         const notifyParts = [
-          theme.fg("accent", `↑${fmtTokenCount(input)}`),
-          theme.fg("success", `↓${fmtTokenCount(output)}`),
+          theme.fg(
+            roleColor(config, "input", "accent"),
+            `↑${fmtTokenCount(input)}`,
+          ),
+          theme.fg(
+            roleColor(config, "output", "success"),
+            `↓${fmtTokenCount(output)}`,
+          ),
           theme.fg(tpsColor(tps ?? 0, config), `${tps ?? 0} t/s`),
           theme.fg("muted", "ttft ") +
-            theme.fg(latencyColor(ttft), fmtDuration(ttft ?? 0)),
+            theme.fg(latencyColor(ttft, config), fmtDuration(ttft ?? 0)),
           theme.fg("muted", "elapsed ") +
-            theme.fg(durationColor(elapsed), fmtDuration(elapsed)),
-          theme.fg(costColor(cost, billed), fmtCost(cost, billed) || "$0.000"),
-          theme.fg(stalls > 0 ? "error" : "success", stallText),
+            theme.fg(durationColor(elapsed, config), fmtDuration(elapsed)),
+          theme.fg(
+            costColor(cost, billed, config),
+            fmtCost(cost, billed) || "$0.000",
+          ),
+          theme.fg(
+            stalls > 0
+              ? roleColor(config, "stall", "error")
+              : roleColor(config, "stallNone", "success"),
+            stallText,
+          ),
           theme.fg("muted", last?.provider ?? "") +
             (lastModel
               ? theme.fg("muted", " ") + theme.fg("accent", lastModel)
@@ -1444,6 +2193,43 @@ export default function piFooter(pi: ExtensionAPI): void {
             renderThinking(theme, last?.thinking || "off"),
         ];
         ctx.ui.notify(notifyParts.join(sep), "info");
+      }
+    }
+    if (config.contextAlerts) {
+      const usage = ctx.getContextUsage();
+      const pct = usage?.percent;
+      if (pct !== null && pct !== undefined) {
+        if (pct >= config.contextThresholds.error) {
+          if (alertedContext !== "error") {
+            ctx.ui.notify(
+              `pi-footer: context ${Math.round(pct)}% (>= ${config.contextThresholds.error}%)`,
+              "warning",
+            );
+            alertedContext = "error";
+          }
+        } else if (pct >= config.contextThresholds.warning) {
+          if (alertedContext === "none") {
+            ctx.ui.notify(
+              `pi-footer: context ${Math.round(pct)}% (>= ${config.contextThresholds.warning}%)`,
+              "warning",
+            );
+            alertedContext = "warning";
+          }
+        } else {
+          alertedContext = "none";
+        }
+      }
+    }
+    if (config.budgetLimitUsd > 0) {
+      const totals = getTotals(ctx);
+      if (totals.cost >= config.budgetLimitUsd && !alertedBudget) {
+        const costText =
+          fmtCost(totals.cost, totals.billed) || `$${totals.cost.toFixed(2)}`;
+        ctx.ui.notify(
+          `pi-footer: session cost ${costText} reached budget $${config.budgetLimitUsd.toFixed(2)}`,
+          "warning",
+        );
+        alertedBudget = true;
       }
     }
     requestRender?.();
@@ -1465,12 +2251,23 @@ export default function piFooter(pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", () => {
     clearGitTimer();
+    clearQuotaTimer();
     stopTpsTicker();
     activeStreams.clear();
     requestRender = null;
   });
 
   // ── Commands ───────────────────────────────────────────────────
+
+  const restartQuotaTimer = () => {
+    clearQuotaTimer();
+    if (config.segments.quota) {
+      void refreshQuotas();
+      quotaTimer = setInterval(() => {
+        void refreshQuotas();
+      }, config.quotaPollMs);
+    }
+  };
 
   const openSettings = async (ctx: ExtensionContext): Promise<void> => {
     if (!ctx.hasUI) {
@@ -1491,6 +2288,9 @@ export default function piFooter(pi: ExtensionAPI): void {
         `${config.wrap ? "[x]" : "[ ]"} wrap`,
         `${config.fullPath ? "[x]" : "[ ]"} fullPath`,
         `${config.notifyOnTurn ? "[x]" : "[ ]"} notifyOnTurn`,
+        `${config.persistHistory ? "[x]" : "[ ]"} persistHistory`,
+        `${config.tpsSmoothing ? "[x]" : "[ ]"} tpsSmoothing`,
+        `${config.contextAlerts ? "[x]" : "[ ]"} contextAlerts`,
         "reload config",
         "done",
       ];
@@ -1499,6 +2299,7 @@ export default function piFooter(pi: ExtensionAPI): void {
       if (choice === "reload config") {
         config = loadConfig();
         invalidateTotals();
+        restartQuotaTimer();
         requestRender?.();
         continue;
       }
@@ -1507,6 +2308,12 @@ export default function piFooter(pi: ExtensionAPI): void {
       else if (label === "fullPath") config.fullPath = !config.fullPath;
       else if (label === "notifyOnTurn")
         config.notifyOnTurn = !config.notifyOnTurn;
+      else if (label === "persistHistory")
+        config.persistHistory = !config.persistHistory;
+      else if (label === "tpsSmoothing")
+        config.tpsSmoothing = !config.tpsSmoothing;
+      else if (label === "contextAlerts")
+        config.contextAlerts = !config.contextAlerts;
       else {
         const key = label as keyof FooterSegments;
         if (key in config.segments) {
@@ -1531,13 +2338,17 @@ export default function piFooter(pi: ExtensionAPI): void {
         "context",
         "contextBar",
         "tokens",
+        "cache",
+        "cacheSavings",
         "cost",
+        "score",
         "tps",
         "ttft",
         "tpsStats",
         "sparkline",
         "elapsed",
         "lastRequest",
+        "quota",
       ],
     };
     const selected = presets[name];
@@ -1565,6 +2376,7 @@ export default function piFooter(pi: ExtensionAPI): void {
       if (action === "reload") {
         config = loadConfig();
         invalidateTotals();
+        restartQuotaTimer();
         requestRender?.();
         ctx.ui.notify(
           `pi-footer config reloaded from ${footerConfigPath()}`,

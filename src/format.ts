@@ -110,14 +110,45 @@ function fmtRate(value: number | undefined): string {
   return value.toFixed(2);
 }
 
+export interface ModelPrice {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}
+
 /** Input/output model price in USD per million tokens: `$0.27/$1.10`. */
-export function fmtPrice(
-  price: { input?: number; output?: number } | undefined | null,
-): string {
+export function fmtPrice(price: ModelPrice | undefined | null): string {
   if (!price || (price.input === undefined && price.output === undefined)) {
     return "";
   }
   return `$${fmtRate(price.input)}/$${fmtRate(price.output)}`;
+}
+
+/** Money saved by cache reads versus paying full input price. */
+export function cacheSavings(
+  totals: SessionTotals,
+  price: ModelPrice | undefined | null,
+): number {
+  if (!price || !Number.isFinite(price.input) || (price.input ?? 0) <= 0) {
+    return 0;
+  }
+  if (totals.cacheRead <= 0) return 0;
+  const inputRate = price.input ?? 0;
+  const cacheRate = price.cacheRead ?? inputRate;
+  const saved = (totals.cacheRead * (inputRate - cacheRate)) / 1_000_000;
+  return Math.max(0, saved);
+}
+
+/** Exponential moving average; starts from `next` when no previous value exists. */
+export function exponentialAverage(
+  previous: number | null,
+  next: number,
+  alpha: number,
+): number {
+  const clamped = Math.max(0, Math.min(1, alpha));
+  if (previous === null || !Number.isFinite(previous)) return next;
+  return previous + clamped * (next - previous);
 }
 
 /** Human duration: `850ms`, `2.3s`, `1m05s`. */
@@ -333,6 +364,7 @@ export interface RequestTimelineBucket {
 
 export interface RequestMetrics {
   index: number;
+  sessionId?: string;
   startedAt: number;
   endedAt: number;
   durationMs: number;

@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="250" viewBox="0 0 1100 250" font-family="monospace" font-size="14">
+  <rect width="1100" height="250" rx="10" fill="#0d1117"/>
+  <rect x="0" y="0" width="1100" height="34" rx="10" fill="#161b22"/>
+  <circle cx="22" cy="17" r="6" fill="#ff5f56"/>
+  <circle cx="42" cy="17" r="6" fill="#ffbd2e"/>
+  <circle cx="62" cy="17" r="6" fill="#27c93f"/>
+  <text x="90" y="22" fill="#8b949e">pi — ~/src/pi-footer</text>
+  <text x="20" y="68" fill="#e6edf3">Cool 😄 Glad it's feeling good now.</text>
+  <text x="20" y="104" fill="#8b949e">↑196</text>
+  <text x="70" y="104" fill="#3fb950">↓11</text>
+  <text x="110" y="104" fill="#58a6ff">deepseek/deepseek-flash</text>
+  <text x="320" y="104" fill="#8b949e">· thinking low</text>
+  <text x="20" y="132" fill="#58a6ff">↑209k</text>
+  <text x="85" y="132" fill="#3fb950">↓90k</text>
+  <text x="140" y="132" fill="#8b949e">cache</text>
+  <text x="190" y="132" fill="#3fb950">99%</text>
+  <text x="230" y="132" fill="#8b949e">R15M W0 · saved</text>
+  <text x="390" y="132" fill="#3fb950">$2.318</text>
+  <text x="460" y="132" fill="#8b949e">·</text>
+  <text x="480" y="132" fill="#d29922">$0.260</text>
+  <text x="540" y="132" fill="#8b949e">·</text>
+  <text x="560" y="132" fill="#8b949e">quota</text>
+  <text x="620" y="132" fill="#3fb950">1%</text>
+  <text x="650" y="132" fill="#3fb950">░</text>
+  <text x="670" y="132" fill="#8b949e">($49.93 left)</text>
+  <text x="20" y="160" fill="#3fb950">84</text>
+  <text x="45" y="160" fill="#8b949e">t/s · ttft</text>
+  <text x="130" y="160" fill="#3fb950">174ms</text>
+  <text x="200" y="160" fill="#8b949e">· avg</text>
+  <text x="250" y="160" fill="#3fb950">76</text>
+  <text x="280" y="160" fill="#8b949e">μ</text>
+  <text x="300" y="160" fill="#3fb950">72</text>
+  <text x="330" y="160" fill="#8b949e">p95</text>
+  <text x="370" y="160" fill="#d29922">88</text>
+  <text x="410" y="160" fill="#3fb950">▁▄▇▅▂▁▇█▅▃▆▇</text>
+  <text x="570" y="160" fill="#8b949e">elapsed</text>
+  <text x="640" y="160" fill="#3fb950">2.4s</text>
+  <text x="20" y="188" fill="#8b949e">last</text>
+  <text x="65" y="188" fill="#58a6ff">450 out</text>
+  <text x="140" y="188" fill="#8b949e">·</text>
+  <text x="160" y="188" fill="#d29922">$0.001</text>
+  <text x="230" y="188" fill="#8b949e">·</text>
+  <text x="250" y="188" fill="#3fb950">no stalls</text>
+  <text x="340" y="188" fill="#8b949e">·</text>
+  <text x="360" y="188" fill="#8b949e">plan mode</text>
+  <text x="450" y="188" fill="#8b949e">·</text>
+  <text x="470" y="188" fill="#3fb950">score 82</text>
+  <text x="560" y="188" fill="#8b949e">·</text>
+  <text x="580" y="188" fill="#8b949e">16:40</text>
+  <text x="20" y="232" fill="#6e7681">pi-footer — footer wraps to show every metric; nothing disappears after 4s.</text>
+</svg>

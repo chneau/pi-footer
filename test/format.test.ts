@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
   cacheHitRate,
+  cacheSavings,
   computeSessionTotals,
   computeTelemetryStats,
   computeTps,
   contextBar,
   emptyTotals,
+  exponentialAverage,
   fmtCost,
   fmtDuration,
   fmtPrice,
@@ -208,6 +210,24 @@ describe("cacheHitRate", () => {
     const totals = { ...emptyTotals(), input: 25, cacheRead: 75 };
     expect(cacheHitRate(totals)).toBe(75);
     expect(cacheHitRate(emptyTotals())).toBeNull();
+  });
+});
+
+describe("cacheSavings", () => {
+  test("estimates savings from cheaper cache reads", () => {
+    const totals = { ...emptyTotals(), cacheRead: 1_000_000 };
+    expect(cacheSavings(totals, { input: 1, cacheRead: 0.1 })).toBeCloseTo(0.9);
+    expect(cacheSavings(totals, { input: 1 })).toBe(0);
+    expect(cacheSavings(totals, undefined)).toBe(0);
+  });
+});
+
+describe("exponentialAverage", () => {
+  test("starts at next value and smooths afterwards", () => {
+    expect(exponentialAverage(null, 80, 0.5)).toBe(80);
+    expect(exponentialAverage(80, 100, 0.5)).toBe(90);
+    expect(exponentialAverage(80, 100, 0)).toBe(80);
+    expect(exponentialAverage(80, 100, 1)).toBe(100);
   });
 });
 

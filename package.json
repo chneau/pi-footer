@@ -1,7 +1,7 @@
 {
-  "name": "pi-footer",
-  "version": "0.1.0",
-  "description": "A clean, dependency-free custom footer for the Pi coding agent: cwd, git, model, context, tokens, cost, live TPS/TTFT, and statuses.",
+  "name": "@chneau/pi-footer",
+  "version": "0.2.0",
+  "description": "Full-featured custom footer and telemetry meter for the Pi coding agent: TPS/TTFT stats, persistence, quotas, cache savings, alerts, and more.",
   "type": "module",
   "main": "src/index.ts",
   "exports": {
