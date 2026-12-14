@@ -1,0 +1,58 @@
+{
+  "name": "pi-footer",
+  "version": "0.1.0",
+  "description": "A clean, dependency-free custom footer for the Pi coding agent: cwd, git, model, context, tokens, cost, live TPS/TTFT, and statuses.",
+  "type": "module",
+  "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "src/index.ts"
+    ]
+  },
+  "keywords": [
+    "pi",
+    "pi-package",
+    "pi-extension",
+    "footer",
+    "tps"
+  ],
+  "author": "Charles Neau",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chneau/pi-footer.git"
+  },
+  "homepage": "https://github.com/chneau/pi-footer#readme",
+  "bugs": {
+    "url": "https://github.com/chneau/pi-footer/issues"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "upgrade": "bun update --latest",
+    "check": "bun run --sequential --no-exit-on-error check:clean check:fmt check:lint check:export lint",
+    "check:clean": "rm -rf dist out build",
+    "check:fmt": "bun fmt --no-script",
+    "check:lint": "bun lint --no-script",
+    "check:export": "bun x fallow dead-code --unused-exports",
+    "lint": "bun check --no-script",
+    "all": "bun run --sequential --no-exit-on-error upgrade check"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
+  }
+}
